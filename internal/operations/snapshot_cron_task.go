@@ -96,7 +96,7 @@ func (op *SnapshotCronTaskOp) Execute(ctx context.Context) error {
 	// up locally forever.
 	op.runUploadRetries(ctx)
 
-	if err := op.runLocalCleanup(); err != nil {
+	if err := op.runLocalCleanup(ctx); err != nil {
 		op.phase("backup_cleanup", "fail", err)
 	} else {
 		op.phase("backup_cleanup", "ok", nil)
@@ -244,7 +244,7 @@ func (op *SnapshotCronTaskOp) runUploadRetries(ctx context.Context) {
 // local copy with no remote copy is that snapshot's ONLY copy, so it is kept
 // past retention and warned about rather than deleted. Without offsite,
 // local-only retention applies as configured and the record goes with the file.
-func (op *SnapshotCronTaskOp) runLocalCleanup() error {
+func (op *SnapshotCronTaskOp) runLocalCleanup(ctx context.Context) error {
 	plan, err := op.deps.Store.Snapshot.GetPlan()
 	if err != nil {
 		return err
@@ -253,18 +253,11 @@ func (op *SnapshotCronTaskOp) runLocalCleanup() error {
 		return nil // schedule removed mid-run
 	}
 
-	// Fail SAFE, not open. An error reading the settings is not the same as
-	// "offsite is not configured": treating it as unconfigured would switch off
-	// the only-copy safeguard below and let retention delete a local archive
-	// whose remote counterpart we simply failed to look up.
-	offsiteConfigured := true
-	cfg, cfgErr := op.deps.Store.Offsite.GetActive()
-	switch {
-	case cfgErr != nil:
-		log.Printf("Warning: could not read offsite settings during snapshot retention (%v); assuming offsite IS configured so the only-copy safeguard stays on", cfgErr)
-	case cfg == nil:
-		offsiteConfigured = false
+	guard, err := newLocalRetentionGuard(ctx, op.deps)
+	if err != nil {
+		return err
 	}
+	var checkErr error
 
 	now := time.Now()
 	cutoff := now.AddDate(0, 0, -plan.CleanupLocalDays)
@@ -305,12 +298,16 @@ func (op *SnapshotCronTaskOp) runLocalCleanup() error {
 		if !rec.CreatedAt.Before(cutoff) {
 			continue
 		}
-		// The only-copy safeguard protects a real copy. A record with no file
-		// behind it protects nothing, and holding it would strand the row
-		// forever: it can never be uploaded, so the condition can never clear.
-		if present && offsiteConfigured && rec.RemotePath == "" {
-			log.Printf("Warning: keeping local snapshot %d past retention: offsite is configured but it has no remote copy (upload it or remove it manually)", rec.ID)
-			continue
+		if present && guard != nil {
+			if err := guard.check(ctx, rec.RemotePath, rec.Size); err != nil {
+				log.Printf("Warning: keeping local snapshot %d past retention: %v", rec.ID, err)
+				// Report a broken catalogue reference once per run. A pending
+				// upload already has its own phase and retry policy.
+				if rec.RemotePath != "" && checkErr == nil {
+					checkErr = fmt.Errorf("kept local snapshot %d: %w", rec.ID, err)
+				}
+				continue
+			}
 		}
 		if verdict.pinExpired {
 			// The last archive in which every instance had data is going away.
@@ -340,7 +337,7 @@ func (op *SnapshotCronTaskOp) runLocalCleanup() error {
 	if reconciled > 0 {
 		log.Printf("Snapshot local cleanup: cleared %d catalogue record(s) whose archive was already gone", reconciled)
 	}
-	return nil
+	return checkErr
 }
 
 // removeLocalSnapshot deletes the archive and then either clears the local
@@ -373,7 +370,7 @@ func (op *SnapshotCronTaskOp) runRemoteCleanup(ctx context.Context) error {
 		return err
 	}
 
-	s3Client, err := s3service.NewClient(ctx, settings)
+	s3Client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		return fmt.Errorf("create S3 client: %w", err)
 	}
@@ -439,7 +436,7 @@ func (op *SnapshotCronTaskOp) runRemoteCleanup(ctx context.Context) error {
 			log.Printf("Warning: offsite snapshot %d was the newest COMPLETE archive in the bucket, but every capture since has been degraded for more than %d days past the %d-day offsite retention window, so the pin holding it has expired and it is being deleted. Run 'oddk checklist' to see which instance is configuration-only.",
 				rec.ID, completePinGraceDays, plan.CleanupRemoteDays)
 		}
-		if err := s3Client.DeleteFile(ctx, s3Client.RelativeKey(key)); err != nil {
+		if err := s3Client.DeleteFile(ctx, key); err != nil {
 			log.Printf("Warning: could not delete remote snapshot %d: %v", rec.ID, err)
 			continue
 		}

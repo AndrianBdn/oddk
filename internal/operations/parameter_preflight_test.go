@@ -1,12 +1,33 @@
 package operations
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
 	"github.com/andrianbdn/oddk/internal/docker"
+	"github.com/andrianbdn/oddk/internal/operr"
 	"github.com/andrianbdn/oddk/internal/store/parameters"
 )
+
+func TestCheckProbedMajor(t *testing.T) {
+	for _, tc := range []struct {
+		output          string
+		wantOK, invalid bool
+	}{
+		{"190002\n", true, false},
+		{"180009\n", false, true},
+		{"200000", false, true},
+		{"", false, false},
+		{"19", false, false},
+		{"190000\n180000", false, false},
+	} {
+		err := checkProbedMajor("example:stable", tc.output, 19)
+		if (err == nil) != tc.wantOK || errors.Is(err, operr.ErrInvalid) != tc.invalid {
+			t.Errorf("probe output %q: got %v, want success=%t invalid=%t", tc.output, err, tc.wantOK, tc.invalid)
+		}
+	}
+}
 
 // The probe is only as good as its argument list: it must hand the target
 // server the same -c list the instance container gets (so a setting the new

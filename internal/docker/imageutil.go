@@ -37,10 +37,7 @@ func DetectPGVersionFromImage(imageName string) (string, bool) {
 		return "", false
 	}
 
-	tag := ""
-	if idx := strings.LastIndex(imageName, ":"); idx >= 0 {
-		tag = imageName[idx+1:]
-	}
+	_, tag, _ := strings.CutLast(imageName, ":")
 
 	// 2. Look for pg(\d+) in the tag portion (e.g., pg18-trixie, 0.8.2-pg18)
 	if tag != "" {

@@ -86,15 +86,14 @@ func RemoveRemoteBackup(ctx context.Context, deps *Dependencies, params RemoveRe
 		return nil, err
 	}
 
-	s3Client, err := s3service.NewClient(ctx, settings)
+	s3Client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		return nil, fmt.Errorf("create S3 client: %w", err)
 	}
 
-	// The stored key includes the configured bucket path; the client re-adds it.
 	// Deletion failure is a warning: the database reference is removed either
 	// way, matching the documented remove-remote semantics.
-	if err := s3Client.DeleteFile(ctx, s3Client.RelativeKey(s3Key)); err != nil {
+	if err := s3Client.DeleteFile(ctx, s3Key); err != nil {
 		deps.Logger.Printf("Warning: failed to delete S3 object %s: %v", s3Key, err)
 	}
 

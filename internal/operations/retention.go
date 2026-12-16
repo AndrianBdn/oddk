@@ -188,6 +188,50 @@ func localArchivePresent(dataDir, location string) bool {
 	return err == nil || !os.IsNotExist(err)
 }
 
+// localRetentionGuard checks the other copy immediately before a local
+// deletion. The remote floor's "assume present on error" rule cannot be used
+// here: an uncertain HEAD must never authorize unlinking a local archive.
+type localRetentionGuard struct {
+	client *s3service.Client
+	bucket string
+}
+
+func newLocalRetentionGuard(ctx context.Context, deps *Dependencies) (*localRetentionGuard, error) {
+	settings, err := GetActiveOffsiteSettingsDecrypted(deps)
+	if err != nil {
+		return nil, fmt.Errorf("read offsite settings for local retention: %w", err)
+	}
+	if settings == nil {
+		return nil, nil // local-only deployment
+	}
+	client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
+	if err != nil {
+		return nil, fmt.Errorf("create S3 client for local retention: %w", err)
+	}
+	return &localRetentionGuard{client: client, bucket: settings.Bucket}, nil
+}
+
+func (g *localRetentionGuard) check(ctx context.Context, location string, size int64) error {
+	if location == "" {
+		return fmt.Errorf("no remote copy recorded")
+	}
+	key, err := parseRemoteS3Location(location, g.bucket)
+	if err != nil {
+		return err
+	}
+	info, err := g.client.StatFile(ctx, key)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return fmt.Errorf("remote copy %s is missing", location)
+	}
+	if size <= 0 || info.Size != size {
+		return fmt.Errorf("cannot confirm size of %s (catalogue %d bytes, S3 %d bytes)", location, size, info.Size)
+	}
+	return nil
+}
+
 // remoteArchivePresent reports whether a catalogued S3 object is really in the
 // bucket. Errors report present, for the same fail-safe reason as above: a
 // HeadObject that failed on a network blip must not license deleting the
@@ -207,7 +251,7 @@ func remoteArchivePresent(ctx context.Context, client *s3service.Client, configu
 		// Not ours to check or delete. The deletion path skips it with a warning.
 		return true
 	}
-	exists, err := client.FileExists(ctx, client.RelativeKey(key))
+	exists, err := client.FileExists(ctx, key)
 	if err != nil {
 		log.Printf("Warning: could not check whether %s still exists (%v); counting it as present so retention stays conservative", location, err)
 		return true

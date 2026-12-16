@@ -60,7 +60,7 @@ func DownloadSnapshot(ctx context.Context, deps *Dependencies, id int, backupDir
 		return nil, operr.Conflictf("a file already exists at %s; move it aside first", localPath)
 	}
 
-	s3Client, err := s3service.NewClient(ctx, settings)
+	s3Client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		return nil, fmt.Errorf("create S3 client: %w", err)
 	}
@@ -70,7 +70,7 @@ func DownloadSnapshot(ctx context.Context, deps *Dependencies, id int, backupDir
 		return nil, operr.Invalidf("snapshot %d has an unusable remote location: %v", id, err)
 	}
 
-	size, digest, err := streamToLocalFileAtomic(ctx, deps.Archives, s3Client, s3Client.RelativeKey(key), localPath, record.SHA256Str)
+	size, digest, err := streamToLocalFileAtomic(ctx, deps.Archives, s3Client, key, localPath, record.SHA256Str)
 	if err != nil {
 		logOffsiteFailure(deps, settings, "snapshot_download", record.Filename, err)
 		return nil, fmt.Errorf("download snapshot: %w", err)
@@ -163,11 +163,11 @@ func RemoveSnapshotRemote(ctx context.Context, deps *Dependencies, id int) error
 			id, bucket, settings.Bucket)
 	}
 
-	s3Client, err := s3service.NewClient(ctx, settings)
+	s3Client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		return fmt.Errorf("create S3 client: %w", err)
 	}
-	if err := s3Client.DeleteFile(ctx, s3Client.RelativeKey(key)); err != nil {
+	if err := s3Client.DeleteFile(ctx, key); err != nil {
 		return fmt.Errorf("delete remote snapshot: %w", err)
 	}
 

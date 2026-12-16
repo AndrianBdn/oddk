@@ -2,11 +2,16 @@ package operations
 
 import (
 	"context"
+	"database/sql"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/andrianbdn/oddk/internal/rfc3339time"
+	backupstore "github.com/andrianbdn/oddk/internal/store/backup"
 	snapshotstore "github.com/andrianbdn/oddk/internal/store/snapshot"
 )
 
@@ -242,5 +247,50 @@ func TestRemoteArchivePresent_UnevaluableLocationsCountAsPresent(t *testing.T) {
 	}
 	if !remoteArchivePresent(ctx, nil, "bucket", "s3://someone-elses-bucket/key.tar.zst") {
 		t.Error("an archive in another bucket was treated as absent; it is not ours to check or delete")
+	}
+}
+
+func TestBackupLocalRetentionChecksOriginalKey(t *testing.T) {
+	deps := offsiteTestDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		switch r.URL.Path {
+		case "/bucket/old/2":
+			w.WriteHeader(http.StatusNotFound)
+		case "/bucket/old/3":
+			w.Header().Set("Content-Length", "1")
+		default:
+			t.Errorf("unexpected key: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	if err := deps.Store.Cron.CreatePlan("app", 3, 1, 14); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		name := strconv.Itoa(i)
+		rec := &backupstore.BackupRecord{
+			InstanceName: "app", Status: "completed", Size: 1,
+			Timestamp:      rfc3339time.Time{Time: time.Now().AddDate(0, 0, -2-i)},
+			LocalPath:      writeArchive(t, deps.DataDir, name, 1),
+			RemoteLocation: sql.NullString{Valid: true, String: "s3://bucket/old/" + name},
+		}
+		if err := deps.Store.Backup.RecordBackup(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := NewCronTaskOp(deps, "app").runLocalCleanup(t.Context()); err == nil {
+		t.Fatal("missing remote backup was not reported")
+	}
+	// The newest two are protected by the floor. The missing object protects
+	// copy 2, but must not prevent the independent cleanup of copy 3.
+	for i := range 3 {
+		if _, err := os.Stat(filepath.Join(deps.DataDir, strconv.Itoa(i))); err != nil {
+			t.Errorf("lost backup %d: %v", i, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(deps.DataDir, "3")); !os.IsNotExist(err) {
+		t.Errorf("expected local backup 3 to expire, got %v", err)
 	}
 }

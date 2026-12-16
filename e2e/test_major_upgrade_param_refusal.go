@@ -91,6 +91,22 @@ func testMajorUpgradeRefusesRejectedParameter(h *TestHarness) error {
 		return fmt.Errorf("expected 400 naming io_workers, got %d: %s", status, body)
 	}
 
+	// This tag gives no version hint. The PG18 binary accepts io_workers,
+	// so only checking the probe's actual answer can catch the mismatch.
+	alias := testPrefix + "-pgupgrade:stable"
+	if err := h.retagImage("postgres:18", alias); err != nil {
+		return fmt.Errorf("tag PG18 for the major mismatch check: %w", err)
+	}
+	defer h.removeImage(alias)
+	status, body, err = h.request("POST", "/api/rdbms/"+instanceName+"/major-upgrade",
+		map[string]string{"targetVersion": "19", "image": alias})
+	if err != nil {
+		return fmt.Errorf("major mismatch request: %w", err)
+	}
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "runs PostgreSQL 18") {
+		return fmt.Errorf("expected 400 naming the actual major, got %d: %s", status, body)
+	}
+
 	log.Println("Step 6: the instance is untouched: running, still 18, data present, no backup taken")
 	_, body, err = h.request("GET", "/api/rdbms/"+instanceName, nil)
 	if err != nil {

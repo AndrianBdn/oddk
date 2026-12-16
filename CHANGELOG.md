@@ -11,6 +11,45 @@ the commit that made it.
 Versions are `0.1.x`: during development every release bumps the patch number,
 whether it carries a feature, a fix or a refactor.
 
+## v0.1.98 — 2026-12-16
+
+### Security
+
+- **Updated the build toolchain to [Go 1.27.5](https://go.dev/doc/devel/release#go1.27.5)**,
+  including security fixes in HTTP and JSON handling. Source builds now
+  require Go 1.27.5 or later.
+- **Updated `github.com/klauspost/compress` to 1.20.2** to fix a zstd
+  decoder panic ([CVE-2026-116591](https://github.com/advisories/GHSA-fpmh-frq8-7rj8)).
+  Existing archives remain compatible.
+- Updated the indirect dependency `github.com/andybalholm/brotli` to 1.2.8
+  for a [decompression memory fix](https://pkg.go.dev/vuln/GO-2026-6888).
+- Updated `golang.org/x/net` to 0.64.0 and `golang.org/x/crypto` to 0.60.0
+  to clear the remaining Go dependency advisories. The accompanying
+  `golang.org/x/tools` update lets the linter read Go 1.27.5 build output.
+
+### Fixed
+
+- **`snapshot apply` rechecks the target after confirmation.** Under the
+  data-directory lock it refuses to replace a deployment that gained instances
+  or whose master key appeared, disappeared or was replaced during preflight.
+- **Restored schedules are paused before installation.** If recovery stops
+  during catalogue reconciliation, starting the daemon can no longer run
+  the source host's schedules by accident. `--no-pause-schedules` still
+  preserves the source's schedule states for failover.
+- **Local retention checks S3 before deleting an archive.** With offsite
+  configured, ODDK keeps the local snapshot or legacy backup unless an S3
+  HEAD request confirms the recorded object and size. A missing, inaccessible
+  or wrong-sized object now fails the cleanup phase in `oddk cron logs`.
+- **Changing `bucketPath` preserves the original keys of catalogued copies.**
+  Downloads, verification and deletion use each recorded S3 location.
+  New uploads use the current prefix.
+  **Action:** If you changed prefixes, check that ODDK still has access to
+  the old keys and run `oddk snapshot verify --all`. Retention can now
+  reach old keys in the same bucket.
+- **`instance major-upgrade` checks the target binary's PostgreSQL major**
+  before taking the backup. It refuses a mismatch even for a tag such as
+  `stable` and uses the verified image ID throughout the upgrade.
+
 ## v0.1.97 — 2026-11-20
 
 PostgreSQL 19 compatibility.

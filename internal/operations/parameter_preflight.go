@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,8 +41,8 @@ var parameterProbePathGUCs = map[string]bool{
 //   - the resolved group fits the instance's RAM (the same estimate
 //     CreateContainer applies, which otherwise runs only after the volume
 //     removal);
-//   - the target image's own server binary accepts each setting's name and
-//     value. It runs `postgres -C server_version_num` with the group's exact
+//   - the target image's server reports the requested major and accepts
+//     each setting. It runs `postgres -C server_version_num` with the group's exact
 //     -c arguments (docker.PostgresConfigArgs, the list the instance container
 //     gets); PostgreSQL parses and validates every -c before it answers -C.
 //     Extension settings (pg_stat_statements.max) are accepted as
@@ -52,11 +53,11 @@ var parameterProbePathGUCs = map[string]bool{
 // shared_preload_libraries (a library the target image lacks), and allocating
 // shared memory. Those still fail only at the new cluster's first start.
 //
-// Only PostgreSQL's own refusal (a FATAL/ERROR line from the probe) is
-// operr.ErrInvalid (400). Anything else (Docker could not run the probe, it
-// was killed, it exited without saying why) is an untagged error (500). Both
+// A major mismatch or PostgreSQL's own refusal (a FATAL/ERROR line) is
+// operr.ErrInvalid (400). Other probe failures, including a missing or
+// malformed version, are untagged errors (500). Both
 // stop the upgrade before the backup and the volume removal.
-func checkTargetAcceptsParameterGroup(ctx context.Context, deps *Dependencies, instanceName, image string, targetMajor int, groupName string, params []parameters.Parameter, cpuCores, ramMB int) error {
+func checkTargetAcceptsParameterGroup(ctx context.Context, deps *Dependencies, instanceName, image, imageID string, targetMajor int, groupName string, params []parameters.Parameter, cpuCores, ramMB int) error {
 	resolved, err := parameters.ResolveParameters(params, cpuCores, ramMB)
 	if err != nil {
 		return operr.Invalidf("parameter group %q does not resolve for this instance (%d CPU, %d MB RAM): %w; nothing was changed", groupName, cpuCores, ramMB, err)
@@ -65,9 +66,11 @@ func checkTargetAcceptsParameterGroup(ctx context.Context, deps *Dependencies, i
 		return operr.Invalidf("parameter group %q: %w; nothing was changed", groupName, err)
 	}
 
+	var version strings.Builder
 	err = runHelperContainer(ctx, deps, helperContainerSpec{
 		ContainerName: fmt.Sprintf("oddk-paramcheck-%s-%d", instanceName, time.Now().UnixNano()),
-		Image:         image,
+		Image:         imageID,
+		CaptureStdout: &version,
 		Entrypoint:    []string{"postgres"},
 		Cmd:           parameterProbeCmd(resolved),
 		// probeRefusal reads PostgreSQL's severity tags, which follow
@@ -83,7 +86,7 @@ func checkTargetAcceptsParameterGroup(ctx context.Context, deps *Dependencies, i
 		Tool:          "postgres -C",
 	})
 	if err == nil {
-		return nil
+		return checkProbedMajor(image, version.String(), targetMajor)
 	}
 	if exitErr, ok := errors.AsType[*helperExitError](err); ok {
 		if refusal, ok := probeRefusal(exitErr); ok {
@@ -105,6 +108,19 @@ func checkTargetAcceptsParameterGroup(ctx context.Context, deps *Dependencies, i
 			groupName, image, exitErr.Status, output)
 	}
 	return fmt.Errorf("check parameter group %q against %s: %w; nothing was changed", groupName, image, err)
+}
+
+// The binary itself reports server_version_num, including for custom images
+// with no PG_MAJOR or version in the tag. An unreadable answer stops the upgrade.
+func checkProbedMajor(image, stdout string, targetMajor int) error {
+	version, err := strconv.Atoi(strings.TrimSpace(stdout))
+	if err != nil || version < 10000 {
+		return fmt.Errorf("could not read server_version_num from image %s (got %q); nothing was changed", image, stdout)
+	}
+	if major := version / 10000; major != targetMajor {
+		return operr.Invalidf("image %s runs PostgreSQL %d but --target-version %d was specified; nothing was changed", image, major, targetMajor)
+	}
+	return nil
 }
 
 // parameterProbeCmd is the probe's argument list for the server binary: a

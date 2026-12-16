@@ -74,12 +74,50 @@ func TestUploadSnapshot_AboveFiveGiBReachesMultipart(t *testing.T) {
 	}
 }
 
-func TestSnapshotRetention_LargeOnlyCopyProtectedUntilUploaded(t *testing.T) {
+func offsiteTestDeps(t *testing.T, handler http.HandlerFunc) *Dependencies {
+	t.Helper()
 	st, dir := newTestStore(t)
-	if err := st.Snapshot.SetPlan(3, 24, 1, 7, "physical"); err != nil {
+	key, err := crypto.GetOrCreateKeyFile(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Offsite.Create(&offsite.OffsiteSettings{Type: offsite.TypeS3, Bucket: "bucket"}); err != nil {
+	secret, err := crypto.EncryptPassword("secret", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	if err := st.Offsite.Create(&offsite.OffsiteSettings{
+		Type: offsite.TypeS3, Bucket: "bucket", Endpoint: &server.URL, BucketPath: new("new/"),
+		AccessKeyID: "key", SecretAccessKey: secret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return &Dependencies{Store: st, DataDir: dir, MasterKey: key, Archives: testCompressor(t)}
+}
+
+func TestSnapshotRetention_LargeOnlyCopyProtectedUntilUploaded(t *testing.T) {
+	const size = 6 * 1024 * 1024 * 1024
+	deps := offsiteTestDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		switch r.URL.Path {
+		case "/bucket/old/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/bucket/old/denied":
+			w.WriteHeader(http.StatusForbidden)
+		case "/bucket/old/truncated":
+			w.Header().Set("Content-Length", "100")
+		case "/bucket/old/oldest":
+			w.Header().Set("Content-Length", fmt.Sprint(size))
+		default:
+			t.Errorf("unexpected key: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	st, dir := deps.Store, deps.DataDir
+	if err := st.Snapshot.SetPlan(3, 24, 1, 7, "physical"); err != nil {
 		t.Fatal(err)
 	}
 	var oldest *snapshotstore.Record
@@ -88,23 +126,34 @@ func TestSnapshotRetention_LargeOnlyCopyProtectedUntilUploaded(t *testing.T) {
 		if err := os.WriteFile(path, []byte("archive"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		rec := &snapshotstore.Record{Filename: filepath.Base(path), LocalPath: path, Size: 6 * 1024 * 1024 * 1024, Status: "completed", CreatedAt: rfc3339time.Time{Time: time.Now().AddDate(0, 0, -10-i)}}
+		rec := &snapshotstore.Record{Filename: filepath.Base(path), LocalPath: path, Size: size, Status: "completed", CreatedAt: rfc3339time.Time{Time: time.Now().AddDate(0, 0, -10-i)}}
 		if err := st.Snapshot.RecordSnapshot(rec); err != nil {
 			t.Fatal(err)
 		}
 		oldest = rec
 	}
-	op := NewSnapshotCronTaskOp(&Dependencies{Store: st}, dir)
-	if err := op.runLocalCleanup(); err != nil {
+	op := NewSnapshotCronTaskOp(deps, dir)
+	if err := op.runLocalCleanup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(oldest.LocalPath); err != nil {
 		t.Fatalf("retention deleted the large archive's only copy: %v", err)
 	}
-	if err := st.Snapshot.SetRemoteLocation(oldest.ID, "s3://bucket/oldest"); err != nil {
+	for _, location := range []string{"s3://bucket/old/missing", "s3://bucket/old/denied", "s3://bucket/old/truncated", "s3://other/old/oldest", "malformed"} {
+		if err := st.Snapshot.SetRemoteLocation(oldest.ID, location); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.runLocalCleanup(t.Context()); err == nil {
+			t.Fatalf("local cleanup did not report unconfirmed copy %q", location)
+		}
+		if _, err := os.Stat(oldest.LocalPath); err != nil {
+			t.Fatalf("local archive lost with unconfirmed copy %q: %v", location, err)
+		}
+	}
+	if err := st.Snapshot.SetRemoteLocation(oldest.ID, "s3://bucket/old/oldest"); err != nil {
 		t.Fatal(err)
 	}
-	if err := op.runLocalCleanup(); err != nil {
+	if err := op.runLocalCleanup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(oldest.LocalPath); !os.IsNotExist(err) {
@@ -116,5 +165,60 @@ func TestSnapshotRetention_LargeOnlyCopyProtectedUntilUploaded(t *testing.T) {
 	}
 	if got == nil || got.LocalPath != "" || got.RemotePath == "" {
 		t.Fatalf("retention lost remote location: %+v", got)
+	}
+}
+
+// The catalogue records a bucket-root key. Changing the upload prefix must
+// never redirect a verification, restore or delete to a different object.
+func TestSnapshotCatalogueAfterPrefixChange(t *testing.T) {
+	path, digest := snapshotFixture(t, testCompressor(t), "db")
+	archive, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deleted atomic.Bool
+	deps := offsiteTestDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bucket/old/snapshot.tar.zst.age" {
+			t.Errorf("wrong S3 key: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", fmt.Sprint(len(archive)))
+		case http.MethodGet:
+			_, _ = w.Write(archive)
+		case http.MethodDelete:
+			deleted.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request: %s", r.Method)
+		}
+	})
+	rec := &snapshotstore.Record{
+		Filename: filepath.Base(path), LocalPath: path, Size: int64(len(archive)),
+		Status: "completed", CreatedAt: rfc3339time.Now(), SHA256Str: digest,
+	}
+	if err := deps.Store.Snapshot.RecordSnapshot(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.Snapshot.SetRemoteLocation(rec.ID, "s3://bucket/old/snapshot.tar.zst.age"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveSnapshotLocal(t.Context(), deps, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifySnapshot(t.Context(), deps, rec.ID, true)
+	if err != nil || !verified.OK || verified.Remote == nil || verified.Remote.Status != CopyVerified {
+		t.Fatalf("verify after prefix change: %+v, %v", verified, err)
+	}
+	if _, err := DownloadSnapshot(t.Context(), deps, rec.ID, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveSnapshotRemote(t.Context(), deps, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !deleted.Load() {
+		t.Fatal("did not delete the original key")
 	}
 }

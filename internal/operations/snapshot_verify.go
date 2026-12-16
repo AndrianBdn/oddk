@@ -179,12 +179,12 @@ func verifyRemoteSnapshotCopy(ctx context.Context, deps *Dependencies, location,
 		check.Detail = err.Error()
 		return check
 	}
-	client, err := s3service.NewClient(ctx, settings)
+	client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		check.Detail = fmt.Sprintf("create S3 client: %v", err)
 		return check
 	}
-	return checkRemoteObject(ctx, deps.Archives, client, client.RelativeKey(key), check, wantSHA256, wantSize, deep)
+	return checkRemoteObject(ctx, deps.Archives, client, key, check, wantSHA256, wantSize, deep)
 }
 
 // checkRemoteObject is verifyRemoteSnapshotCopy past the settings lookup, so it

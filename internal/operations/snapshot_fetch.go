@@ -119,17 +119,7 @@ func newSnapshotFetchClient(ctx context.Context, deps *Dependencies, spec *Remot
 	source := pickSnapshotCredsSource(settings, bucket, spec.Endpoint, spec.Credentials != nil)
 	switch source {
 	case credSourceOffsite:
-		// The stored settings supply the CREDENTIALS, not the key layout: the
-		// URI names an absolute bucket key that may live outside this
-		// deployment's configured bucketPath (another deployment sharing the
-		// bucket under a different prefix). Build the client prefix-free and
-		// use the key verbatim — re-scoping it under our own prefix would stat
-		// bucketPath+key and either refuse a perfectly real object or, worse,
-		// fetch a different one.
-		prefixFree := *settings
-		emptyPath := ""
-		prefixFree.BucketPath = &emptyPath
-		client, err := s3service.NewClient(ctx, &prefixFree)
+		client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("create S3 client from offsite settings: %w", err)
 		}
@@ -239,8 +229,7 @@ type FetchResult struct {
 //   - the stream lands in a dot-prefixed temp name and is renamed into place,
 //     so a crash can never leave a partial file at the final name.
 //
-// uri is the operator's original s3:// form, used verbatim in messages (key
-// may have had a configured bucket path stripped for the client to re-add).
+// uri is the operator's original s3:// form, used verbatim in messages.
 // c verifies the download, so it must hold the archive's key.
 func FetchRemoteSnapshot(ctx context.Context, c *compression.Compressor, client *s3service.Client, uri, key, destDir string, progress io.Writer) (*FetchResult, error) {
 	bucket, _, _ := s3service.ParseS3URI(uri)

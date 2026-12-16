@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/andrianbdn/oddk/internal/services/s3"
@@ -85,7 +84,7 @@ func (op *CronTaskOp) Execute(ctx context.Context) error {
 	// retried backup can be pruned by local retention in the same pass.
 	op.runUploadRetries(ctx)
 
-	if err := op.runLocalCleanup(); err != nil {
+	if err := op.runLocalCleanup(ctx); err != nil {
 		op.phase("backup_cleanup", "fail", err)
 		log.Printf("Local cleanup failed for instance %s: %v", op.instanceName, err)
 	} else {
@@ -223,7 +222,7 @@ func (op *CronTaskOp) runUploadRetries(ctx context.Context) {
 // total data loss. A stale backup beats none.
 const minRetainedBackups = 2
 
-func (op *CronTaskOp) runLocalCleanup() error {
+func (op *CronTaskOp) runLocalCleanup(ctx context.Context) error {
 	plan, err := op.deps.Store.Cron.GetPlan(op.instanceName)
 	if err != nil {
 		// Plan might have been deleted - skip cleanup gracefully
@@ -236,26 +235,11 @@ func (op *CronTaskOp) runLocalCleanup() error {
 		return fmt.Errorf("listing backups: %w", err)
 	}
 
-	// When offsite is configured, the local copy may be a backup's ONLY copy if
-	// its upload failed. Never age out such a copy — otherwise a single failed
-	// upload night silently loses that backup entirely. Without offsite,
-	// local-only retention applies as configured.
-	//
-	// Fail SAFE, not open. An error reading the settings is not the same as
-	// "offsite is not configured": treating it as unconfigured would switch off
-	// the only-copy safeguard below and let retention delete a local archive
-	// whose remote counterpart we simply failed to look up. (This mirrors
-	// SnapshotCronTaskOp.runLocalCleanup, where the same reasoning is spelled
-	// out — the two paths must not diverge on a data-safety rule.)
-	offsiteConfigured := true
-	cfg, cfgErr := op.deps.Store.Offsite.GetActive()
-	switch {
-	case cfgErr != nil:
-		log.Printf("Warning: could not read offsite settings during backup retention for %s (%v); assuming offsite IS configured so the only-copy safeguard stays on",
-			op.instanceName, cfgErr)
-	case cfg == nil:
-		offsiteConfigured = false
+	guard, err := newLocalRetentionGuard(ctx, op.deps)
+	if err != nil {
+		return err
 	}
+	var checkErr error
 
 	now := time.Now()
 	localCutoff := now.AddDate(0, 0, -plan.CleanupLocalDays)
@@ -295,14 +279,17 @@ func (op *CronTaskOp) runLocalCleanup() error {
 			continue
 		}
 
-		// The only-copy safeguard protects a real copy; a record with no file
-		// behind it protects nothing and would otherwise be stranded forever.
-		if present && offsiteConfigured && !backup.RemoteLocation.Valid {
-			log.Printf("Warning: keeping local backup %d for instance %s past retention: offsite is configured but this backup has no remote copy (upload it or remove it manually)",
-				backup.ID, op.instanceName)
-			continue
+		if present && guard != nil {
+			if err := guard.check(ctx, backup.RemotePath, backup.Size); err != nil {
+				log.Printf("Warning: keeping local backup %d past retention: %v", backup.ID, err)
+				// Report a broken catalogue reference once per run. A pending
+				// upload already has its own phase and retry policy.
+				if backup.RemotePath != "" && checkErr == nil {
+					checkErr = fmt.Errorf("kept local backup %d: %w", backup.ID, err)
+				}
+				continue
+			}
 		}
-
 		if err := op.deps.Store.Backup.RemoveLocalCopy(backup.ID, op.instanceName); err != nil {
 			log.Printf("Warning: failed to remove local copy of backup %d: %v", backup.ID, err)
 		} else {
@@ -315,7 +302,7 @@ func (op *CronTaskOp) runLocalCleanup() error {
 			op.instanceName, localDeleted, plan.CleanupLocalDays)
 	}
 
-	return nil
+	return checkErr
 }
 
 func (op *CronTaskOp) runRemoteCleanup(ctx context.Context) error {
@@ -346,7 +333,7 @@ func (op *CronTaskOp) runRemoteCleanup(ctx context.Context) error {
 
 	remoteDeleted := 0
 
-	s3Client, err := s3.NewClient(ctx, offsiteConfig)
+	s3Client, err := s3.NewClientForAbsoluteKeys(ctx, offsiteConfig)
 	if err != nil {
 		return fmt.Errorf("creating S3 client: %w", err)
 	}
@@ -379,37 +366,23 @@ func (op *CronTaskOp) runRemoteCleanup(ctx context.Context) error {
 			}
 		}
 
-		if backupTime.Before(remoteCutoff) {
-			remotePath := backup.RemoteLocation.String
-			if s3Path, ok := strings.CutPrefix(remotePath, "s3://"); ok {
-				pathParts := strings.SplitN(s3Path, "/", 2)
-				if len(pathParts) == 2 {
-					bucketName := pathParts[0]
-					fullKey := pathParts[1] // e.g., "cron-cleanup-test/instance/2024-01-01/backup.tar.zst"
-
-					if bucketName != offsiteConfig.Bucket {
-						log.Printf("Warning: skipping deletion of backup %d - bucket mismatch (stored: %s, configured: %s)",
-							backup.ID, bucketName, offsiteConfig.Bucket)
-						continue
-					}
-
-					// The stored key includes the configured bucket path; the
-					// client re-adds it, so strip it here.
-					keyWithoutPrefix := s3Client.RelativeKey(fullKey)
-
-					if err := s3Client.DeleteFile(ctx, keyWithoutPrefix); err != nil {
-						log.Printf("Warning: failed to delete remote backup %d from S3: %v", backup.ID, err)
-					} else {
-						// Clear remote location in database after successful S3 deletion
-						if err := op.deps.Store.Backup.RemoveRemoteCopy(backup.ID, op.instanceName); err != nil {
-							log.Printf("Warning: failed to clear remote location for backup %d: %v", backup.ID, err)
-						} else {
-							remoteDeleted++
-						}
-					}
-				}
-			}
+		if !backupTime.Before(remoteCutoff) {
+			continue
 		}
+		key, err := parseRemoteS3Location(backup.RemoteLocation.String, offsiteConfig.Bucket)
+		if err != nil {
+			log.Printf("Warning: skipping deletion of backup %d: %v", backup.ID, err)
+			continue
+		}
+		if err := s3Client.DeleteFile(ctx, key); err != nil {
+			log.Printf("Warning: failed to delete remote backup %d from S3: %v", backup.ID, err)
+			continue
+		}
+		if err := op.deps.Store.Backup.RemoveRemoteCopy(backup.ID, op.instanceName); err != nil {
+			log.Printf("Warning: failed to clear remote location for backup %d: %v", backup.ID, err)
+			continue
+		}
+		remoteDeleted++
 	}
 
 	if remoteDeleted > 0 {

@@ -94,10 +94,8 @@ type SnapshotApplyPlan struct {
 	// replaced, and carried into the rebuild so it is read exactly once.
 	LogicalInputs map[string]*logicalRestoreInputs
 
-	// ExistingKeyPath is set when the target already has a master.key that
-	// will be displaced (the normal case: the installer started the daemon,
-	// which generated one).
-	ExistingKeyPath string
+	// Recheck the target key under the data-dir lock after confirmation.
+	existingKey os.FileInfo
 
 	// PulledImages lists images preflight fetched onto this host. Recorded so
 	// the summary can be honest that preflight was not purely read-only.
@@ -243,11 +241,13 @@ func PreflightSnapshotApply(ctx context.Context, params *SnapshotApplyParams) (*
 				strings.Join(existing, ", "), filepath.Join(params.DataDir, "oddk.db")))
 	}
 	keyPath := filepath.Join(params.DataDir, "master.key")
-	if _, statErr := os.Stat(keyPath); statErr == nil {
-		plan.ExistingKeyPath = keyPath
+	if info, statErr := os.Lstat(keyPath); statErr == nil {
+		plan.existingKey = info
 		pass("Target deployment is empty", "existing master.key will be replaced")
-	} else {
+	} else if os.IsNotExist(statErr) {
 		pass("Target deployment is empty", "")
+	} else {
+		return fail("Target deployment is empty", "", fmt.Errorf("inspect target master.key: %w", statErr))
 	}
 
 	// 4. Every image the rebuild needs must be present, pulled now if not.
@@ -632,15 +632,45 @@ func ExecuteSnapshotApply(ctx context.Context, plan *SnapshotApplyPlan, progress
 	}
 	defer lock.Release()
 
+	// Preflight can take hours, followed by an interactive confirmation. A
+	// daemon or another apply may have come and gone before we took the lock.
+	existing, err := existingInstanceNames(params.DataDir)
+	if err != nil {
+		return nil, appendNoChanges(err)
+	}
+	if len(existing) != 0 {
+		return nil, appendNoChanges(operr.Conflictf("target is no longer empty (instances: %s); run preflight again", strings.Join(existing, ", ")))
+	}
+	keyPath := filepath.Join(params.DataDir, "master.key")
+	keyInfo, err := os.Lstat(keyPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, appendNoChanges(fmt.Errorf("inspect target master.key: %w", err))
+	}
+	if (keyInfo == nil) != (plan.existingKey == nil) || (keyInfo != nil && !os.SameFile(keyInfo, plan.existingKey)) {
+		return nil, appendNoChanges(operr.Conflictf("target master.key changed during preflight; run preflight again"))
+	}
+
+	// A crash or a catalogue error after installation must never leave a
+	// rehearsal host with the source's live schedules and offsite credentials.
 	result := &SnapshotApplyResult{}
+	// NewStore creates a missing database. Refuse if the staging area was
+	// swept while we waited for confirmation, even on an explicit failover.
+	stagedDB := filepath.Join(plan.ExtractedDir, snapshotStoreFile)
+	if _, err := os.Stat(stagedDB); err != nil {
+		return nil, appendNoChanges(fmt.Errorf("inspect staged oddk.db: %w", err))
+	}
+	if !params.NoPauseSchedules {
+		if err := pauseStagedSchedules(stagedDB, plan.MasterKey, result); err != nil {
+			return nil, appendNoChanges(err)
+		}
+	}
 	stamp := time.Now().UTC().Format("20060102150405")
 
 	// 1. Install master.key, displacing any generated one. The old key is
 	//    renamed rather than deleted: the empty-deployment guard means it
 	//    protects nothing, but destroying key material silently is not a habit
 	//    worth having.
-	keyPath := filepath.Join(params.DataDir, "master.key")
-	if plan.ExistingKeyPath != "" {
+	if keyInfo != nil {
 		replaced := keyPath + ".replaced-" + stamp
 		if err := os.Rename(keyPath, replaced); err != nil {
 			return nil, fmt.Errorf("set aside existing master.key: %w", err)
@@ -663,13 +693,17 @@ func ExecuteSnapshotApply(ctx context.Context, plan *SnapshotApplyPlan, progress
 		}
 		result.ReplacedDBAs = replaced
 		result.TokensReplaced = true
-		// WAL/SHM sidecars of the displaced database would otherwise be
-		// misread as belonging to the newly installed one.
-		for _, sidecar := range []string{"-wal", "-shm"} {
-			_ = os.Remove(dbPath + sidecar)
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("inspect existing oddk.db: %w", err)
+	}
+	// Never let stale sidecars replay over the prepared database, including
+	// after an interrupted earlier apply left only the sidecars behind.
+	for _, sidecar := range []string{"-wal", "-shm"} {
+		if err := os.Remove(dbPath + sidecar); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("remove stale oddk.db%s: %w", sidecar, err)
 		}
 	}
-	if err := copyFile(filepath.Join(plan.ExtractedDir, snapshotStoreFile), dbPath, 0o600); err != nil {
+	if err := copyFile(stagedDB, dbPath, 0o600); err != nil {
 		return nil, fmt.Errorf("install oddk.db: %w", err)
 	}
 	emitLine(progress, "  ✓ oddk.db installed (%d instances)", len(plan.Manifest.Instances))
@@ -726,13 +760,7 @@ func ExecuteSnapshotApply(ctx context.Context, plan *SnapshotApplyPlan, progress
 			snapRepointed, snapCleared)
 	}
 
-	// 3d. Suspend the restored schedules — see pauseRestoredSchedules.
-	snapshotPaused, backupsPaused, err := pauseRestoredSchedules(st, params.NoPauseSchedules)
-	if err != nil {
-		return nil, err
-	}
-	result.SnapshotCronPaused = snapshotPaused
-	result.BackupCronsPaused = backupsPaused
+	// 3d. Report the schedules installed with the staged database.
 	switch {
 	case params.NoPauseSchedules:
 		snapshotActive, backupsActive, countErr := countActiveRestoredSchedules(st)
@@ -744,9 +772,9 @@ func ExecuteSnapshotApply(ctx context.Context, plan *SnapshotApplyPlan, progress
 			emitLine(progress, "  ○ Restored schedules left RUNNING (%s) — --no-pause-schedules",
 				DescribeScheduleSet(snapshotActive, backupsActive))
 		}
-	case snapshotPaused || backupsPaused > 0:
+	case result.SnapshotCronPaused || result.BackupCronsPaused > 0:
 		emitLine(progress, "  ✓ Restored schedules PAUSED (%s) — nothing writes to the offsite bucket until you resume",
-			DescribeScheduleSet(snapshotPaused, backupsPaused))
+			DescribeScheduleSet(result.SnapshotCronPaused, result.BackupCronsPaused))
 	}
 
 	// 3e. Record the sizes preflight fitted to this host, for configuration-only
@@ -1233,6 +1261,28 @@ func checkLocaleProviders(extractedDir string, instances []*InstanceMeta) error 
 			return operr.Invalidf("database %q on instance %q uses locale provider %q; snapshot apply only reproduces libc locales, and restoring it would silently change collation. Restore that database manually",
 				db.Name, meta.Name, db.LocProvider)
 		}
+	}
+	return nil
+}
+
+// pauseStagedSchedules operates on the extracted copy only. copyFile installs
+// just oddk.db, so ensure SQLite has flushed any WAL changes into that file.
+func pauseStagedSchedules(stagedDB string, masterKey []byte, result *SnapshotApplyResult) error {
+	st, err := store.NewStore(stagedDB, filepath.Dir(stagedDB), masterKey)
+	if err != nil {
+		return fmt.Errorf("open staged store: %w", err)
+	}
+	defer func() { _ = st.Sqlx.Close() }()
+	result.SnapshotCronPaused, result.BackupCronsPaused, err = pauseRestoredSchedules(st, false)
+	if err != nil {
+		return err
+	}
+	var busy, frames, checkpointed int
+	if err := st.Sqlx.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed); err != nil {
+		return fmt.Errorf("checkpoint staged store: %w", err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("staged store is busy, cannot install paused schedules")
 	}
 	return nil
 }

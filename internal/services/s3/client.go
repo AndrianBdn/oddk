@@ -133,6 +133,14 @@ func NewClient(ctx context.Context, settings *offsite.OffsiteSettings) (*Client,
 	return NewClientFromConfig(awsCfg, t), nil
 }
 
+// NewClientForAbsoluteKeys uses the stored credentials and endpoint, leaving
+// bucket-root keys from s3:// URIs intact even if the upload prefix changed.
+func NewClientForAbsoluteKeys(ctx context.Context, settings *offsite.OffsiteSettings) (*Client, error) {
+	prefixFree := *settings
+	prefixFree.BucketPath = nil
+	return NewClient(ctx, &prefixFree)
+}
+
 // NewClientStatic builds a client from an explicit credential triple — the
 // daemon side of client→daemon credential transport for restoring from a
 // bucket the stored offsite settings do not cover. The credentials live only
@@ -370,20 +378,6 @@ func (c *Client) DeleteFile(ctx context.Context, key string) error {
 
 func (c *Client) GetBucketPath() string {
 	return c.bucketPath
-}
-
-// RelativeKey strips the configured bucket-path prefix from a key taken out
-// of a stored s3://bucket/<key> location, yielding the key to pass to this
-// client's methods (which re-add the prefix). Keys recorded under a different
-// bucket path pass through unchanged.
-func (c *Client) RelativeKey(fullKey string) string {
-	if c.bucketPath == "" {
-		return fullKey
-	}
-	if trimmed, ok := strings.CutPrefix(fullKey, c.bucketPath); ok {
-		return trimmed
-	}
-	return fullKey
 }
 
 // ObjectInfo describes one listed S3 object. Key is the full bucket-root key

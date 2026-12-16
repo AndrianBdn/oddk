@@ -578,7 +578,12 @@ directory before anything is touched — a failed apply keeps it there for the
 retry (re-running with the same `--s3-uri` reuses it), and it is pruned
 automatically after 7 days.
 
-> **`apply` pauses every restored schedule, and that is on purpose.** The
+After confirmation, `apply` locks the data directory and checks that the
+target still has no instances and the master key has not been replaced,
+created or removed since preflight. If the target changed, inspect it before
+retrying.
+
+> **`apply` pauses every restored schedule before installing the database.** The
 > archive carries the source host's `oddk.db`, which holds its snapshot
 > schedule, its per-instance backup schedules *and* its offsite bucket and
 > credentials. Starting the daemon unpaused would put two hosts on one bucket:
@@ -683,11 +688,16 @@ configured):
 - **`bucketPath`** — optional key prefix. It must end with `/` (e.g.
   `oddk-backups/`), must not start with `/`, and may not contain `//` or
   `.`/`..` segments — so a malformed prefix can't scatter uploads across the
-  bucket root. Empty means the bucket root.
+  bucket root. Empty means the bucket root. Changing the prefix affects new
+  uploads and listings. Downloads, verification and retention still use the
+  original keys recorded in the catalogue, including keys under old prefixes.
 
 When offsite is configured, each scheduled snapshot run uploads the new
-snapshot, retries earlier failed uploads, and then applies retention — and
-local retention never deletes an archive whose only copy is local.
+snapshot, retries earlier failed uploads, and then applies retention.
+Before expiring a local archive, ODDK checks the S3 object's existence and
+size with a HEAD request. If the object is missing, inaccessible or the wrong
+size, ODDK keeps the local file and reports the problem in `oddk cron logs`.
+Use `oddk snapshot verify --all --deep` to check the contents as well.
 
 Retention keeps the newest two snapshots regardless of age, plus the newest
 **complete** one (every instance captured with data), so a run of degraded
@@ -743,7 +753,9 @@ oddk instance major-upgrade app --target-version 19 --yes
 > before a major upgrade; changes made after it starts are not migrated.
 > Cross-major `switch` is rejected up front — use `major-upgrade`.
 >
-> Before it backs anything up, `major-upgrade` has the target image check each
+> Before it backs anything up, `major-upgrade` checks that the target server
+> binary reports the requested PostgreSQL major. It uses that same image ID
+> throughout the upgrade. It also has the target image check each
 > setting in the instance's parameter group, and refuses (changing nothing) if
 > the new major rejects one — for example `io_workers`, which PostgreSQL 19
 > removed. Fix the group, or move the instance to another one with
@@ -989,7 +1001,7 @@ The daemon does not mint a token itself. Provision a CLI config with
 `sudo` needed; `--json` prints the config instead of eval-able shell). The CLI
 reads `.oddk-cli.json` in the current directory or `~/.config/oddk/cli.json`.
 
-**Toolchain:** Go 1.27.1+ (see `go.mod`), Docker. Linux (primary) or macOS (development).
+**Toolchain:** Go 1.27.5+ (see `go.mod`), Docker. Linux (primary) or macOS (development).
 
 ## License
 

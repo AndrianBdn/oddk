@@ -72,7 +72,7 @@ func DropAllBackups(ctx context.Context, deps *Dependencies) (*DropAllBackupsRes
 	if settings != nil {
 		for _, rec := range records {
 			if rec.RemoteLocation.Valid {
-				s3Client, err = s3service.NewClient(ctx, settings)
+				s3Client, err = s3service.NewClientForAbsoluteKeys(ctx, settings)
 				if err != nil {
 					return nil, fmt.Errorf("create S3 client (offsite is configured and some backups have remote copies): %w", err)
 				}
@@ -133,7 +133,7 @@ func DropAllBackups(ctx context.Context, deps *Dependencies) (*DropAllBackupsRes
 					keepRemoteRecord("parse remote location", parseErr)
 					continue
 				}
-				if delErr := s3Client.DeleteFile(ctx, s3Client.RelativeKey(s3Key)); delErr != nil {
+				if delErr := s3Client.DeleteFile(ctx, s3Key); delErr != nil {
 					keepRemoteRecord("delete S3 object", delErr)
 					continue
 				}

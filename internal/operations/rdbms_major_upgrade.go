@@ -59,6 +59,7 @@ type upgradePlan struct {
 	instance       *instances.RDBMSInstance
 	targetVersion  string
 	targetImage    string
+	targetImageID  string // pin the probed binary through the dump and restore
 	password       string
 	parameterGroup *parameters.ParameterGroup
 	roleNames      []string
@@ -142,7 +143,8 @@ func (op *UpgradeRDBMSOp) validateAndPlan(ctx context.Context) (*upgradePlan, er
 	}
 
 	// Target image must already be pulled (mirror switch wording for status mapping)
-	if _, exists := op.deps.Docker.CheckImageExists(targetImage); !exists {
+	imageID, exists := op.deps.Docker.GetImageID(targetImage)
+	if !exists || imageID == "" {
 		return nil, operr.Invalidf("image not found locally. Please run 'oddk pull --image %s' first", targetImage)
 	}
 
@@ -156,7 +158,7 @@ func (op *UpgradeRDBMSOp) validateAndPlan(ctx context.Context) (*upgradePlan, er
 	}
 	// The target cluster is started with this group only after the old volume
 	// is gone, so prove now that the new major accepts it.
-	if err := checkTargetAcceptsParameterGroup(ctx, op.deps, name, targetImage, targetMajor,
+	if err := checkTargetAcceptsParameterGroup(ctx, op.deps, name, targetImage, imageID, targetMajor,
 		instance.ParameterGroup, parameterGroup.Parameters, instance.CPUCores, instance.RAMMB); err != nil {
 		return nil, err
 	}
@@ -174,6 +176,7 @@ func (op *UpgradeRDBMSOp) validateAndPlan(ctx context.Context) (*upgradePlan, er
 		instance:       instance,
 		targetVersion:  targetVersion,
 		targetImage:    targetImage,
+		targetImageID:  imageID,
 		password:       password,
 		parameterGroup: parameterGroup,
 		roleNames:      roleNames,
@@ -253,6 +256,11 @@ func (op *UpgradeRDBMSOp) replaceCluster(ctx context.Context, plan *upgradePlan,
 	name := op.params.Name
 	instance := plan.instance
 
+	// A long dump gives an external pull time to move or remove the tag.
+	if id, ok := op.deps.Docker.GetImageID(plan.targetImage); !ok || id != plan.targetImageID {
+		return operr.Conflictf("target image %s changed or disappeared during backup; retry the upgrade", plan.targetImage)
+	}
+
 	// Mark the instance as upgrading. From here, DB access uses direct
 	// connections (ConnectToRunningInstance rejects non-"running" status).
 	if err := op.deps.Store.Instances.UpdateStatus(name, instances.StatusUpgrading); err != nil {
@@ -291,7 +299,7 @@ func (op *UpgradeRDBMSOp) replaceCluster(ctx context.Context, plan *upgradePlan,
 	newContainerID, err := op.deps.Docker.CreateContainer(
 		name,
 		plan.targetVersion,
-		plan.targetImage,
+		plan.targetImageID,
 		instance.Port,
 		initdbPassword,
 		instance.CPUCores,
@@ -332,7 +340,7 @@ func (op *UpgradeRDBMSOp) replaceCluster(ctx context.Context, plan *upgradePlan,
 func (op *UpgradeRDBMSOp) restoreIntoCluster(ctx context.Context, plan *upgradePlan, extractedDir string, dbs []DatabaseMeta, recoverHint string) (int, error) {
 	restored, err := RestoreClusterFromArchive(ctx, op.deps, RestoreClusterParams{
 		InstanceName:  op.params.Name,
-		Image:         plan.targetImage,
+		Image:         plan.targetImageID,
 		Major:         majorOrZero(op.params.TargetVersion),
 		Port:          plan.instance.Port,
 		Password:      plan.password,

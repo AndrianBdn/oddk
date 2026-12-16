@@ -30,7 +30,7 @@ type UploadSnapshotResult struct {
 // UploadSnapshot ships one snapshot archive offsite.
 //
 // Mirrors UploadBackup: same client, same log table, same s3:// location format
-// (prefix baked in, which is why RelativeKey exists on the read side).
+// (the stored URI includes the upload prefix).
 func UploadSnapshot(ctx context.Context, deps *Dependencies, id int) (*UploadSnapshotResult, error) {
 	settings, err := GetActiveOffsiteSettingsDecrypted(deps)
 	if err != nil {

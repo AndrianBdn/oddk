@@ -46,7 +46,7 @@ func DownloadBackup(ctx context.Context, deps *Dependencies, params DownloadBack
 		return nil, err
 	}
 
-	s3Client, err := s3service.NewClient(ctx, settings)
+	s3Client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
 	if err != nil {
 		return nil, fmt.Errorf("create S3 client: %w", err)
 	}
@@ -61,8 +61,7 @@ func DownloadBackup(ctx context.Context, deps *Dependencies, params DownloadBack
 	// AT a genuine backup name on a crash, and the daemon's startup sweep only
 	// REPORTS unreferenced archives — it never deletes them, precisely because
 	// one might be a file an operator parked there for 'backup restore --file'.
-	// The stored key includes the configured bucket path; the client re-adds it.
-	written, digest, err := streamToLocalFileAtomic(ctx, deps.Archives, s3Client, s3Client.RelativeKey(s3Key), localPath, backup.SHA256Str)
+	written, digest, err := streamToLocalFileAtomic(ctx, deps.Archives, s3Client, s3Key, localPath, backup.SHA256Str)
 	if err != nil {
 		return nil, err
 	}
