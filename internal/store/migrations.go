@@ -37,6 +37,7 @@ func (s *Store) runAllMigrations() error {
 		{"020_instance_status_check", migration020InstanceStatusCheck},
 		{"021_schedule_pause", migration021SchedulePause},
 		{"022_archive_sha256", migration022ArchiveSHA256},
+		{"023_snapshot_verification", migration023SnapshotVerification},
 	}
 
 	for _, m := range migrations {
@@ -643,4 +644,21 @@ func migration022ArchiveSHA256(sqx *sqlx.DB) error {
 		sqx.MustExec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN sha256 TEXT`, table))
 	}
 	return nil
+}
+
+// Existing runs and per-instance backups have no verification phase.
+func migration023SnapshotVerification(sqx *sqlx.DB) error {
+	tx, err := sqx.Beginx()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
+		ALTER TABLE cron_logs ADD COLUMN verify_status TEXT;
+		ALTER TABLE cron_logs ADD COLUMN verify_finished_at TEXT;
+		ALTER TABLE cron_logs ADD COLUMN verify_error TEXT;
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

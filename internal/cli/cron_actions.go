@@ -13,10 +13,8 @@ import (
 	"github.com/andrianbdn/oddk/internal/store/cron"
 )
 
-// cronPhases are the four phases of a scheduled run, in execution order, paired
-// with the short column heading each gets. Every phase runs even when an earlier
-// one failed — retention must still happen on a night the capture failed — so
-// all four are always shown rather than stopping at the first failure.
+// cronPhases lists all phases in execution order. Older logs and legacy
+// backups have no verification status.
 var cronPhases = []struct {
 	Header string
 	Status func(*cron.CronLog) *string
@@ -26,6 +24,7 @@ var cronPhases = []struct {
 	{"UPLOAD", func(l *cron.CronLog) *string { return l.BackupUploadStatus }, func(l *cron.CronLog) *string { return l.BackupUploadError }},
 	{"LOCAL-RET", func(l *cron.CronLog) *string { return l.BackupCleanupStatus }, func(l *cron.CronLog) *string { return l.BackupCleanupError }},
 	{"OFFSITE-RET", func(l *cron.CronLog) *string { return l.BackupRemoteCleanupStatus }, func(l *cron.CronLog) *string { return l.BackupRemoteCleanupError }},
+	{"VERIFY", func(l *cron.CronLog) *string { return l.VerifyStatus }, func(l *cron.CronLog) *string { return l.VerifyError }},
 }
 
 func (c *Client) cronLogsAction(ctx context.Context, cmd *cli.Command) error {
@@ -148,6 +147,8 @@ func cronPhaseGlyph(status *string, runIncomplete bool) string {
 		return "○"
 	}
 	switch *status {
+	case "running":
+		return "…"
 	case "ok":
 		return "✓"
 	case "fail":
@@ -159,7 +160,7 @@ func cronPhaseGlyph(status *string, runIncomplete bool) string {
 
 func cronLogHasFailure(l *cron.CronLog) bool {
 	for _, p := range cronPhases {
-		if s := p.Status(l); s != nil && *s == "fail" {
+		if cron.PhaseFailed(p.Status(l)) {
 			return true
 		}
 	}

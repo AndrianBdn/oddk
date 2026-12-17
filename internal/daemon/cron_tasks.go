@@ -70,13 +70,13 @@ func (t *CronTaskTracker) RunTask(ctx context.Context, instanceName string) bool
 // snapshot dumps every instance, so it must not run alongside a per-instance
 // backup.
 func (t *CronTaskTracker) executeTask(ctx context.Context, instanceName string) {
-	var op operations.Operation
+	var err error
 	if instanceName == operations.SnapshotCronInstance {
-		op = operations.NewSnapshotCronTaskOp(t.opDeps, t.backupDir)
+		err = t.executor.RunScheduledSnapshot(ctx, t.opDeps, t.backupDir)
 	} else {
-		op = operations.NewCronTaskOp(t.opDeps, instanceName)
+		err = t.executor.Execute(ctx, operations.NewCronTaskOp(t.opDeps, instanceName))
 	}
-	if err := t.executor.Execute(ctx, op); err != nil {
+	if err != nil {
 		log.Printf("Cron task failed for %s: %v", instanceName, err)
 	} else {
 		log.Printf("Cron task completed successfully for %s", instanceName)

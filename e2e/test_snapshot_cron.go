@@ -143,6 +143,37 @@ func testSnapshotCron(h *TestHarness) error {
 		return fmt.Errorf("catalogue record has no local location")
 	}
 
+	log.Println("Step 5b: Scheduled verification is visible through cron logs")
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		output, err = h.runCLI("cron", "logs", "--json")
+		if err != nil {
+			return fmt.Errorf("cron logs: %w", err)
+		}
+		var history struct {
+			Logs []struct {
+				VerifyStatus string `json:"verifyStatus"`
+				CompletedAt  string `json:"completedAt"`
+			} `json:"logs"`
+		}
+		if err := json.Unmarshal([]byte(output), &history); err != nil {
+			return fmt.Errorf("parse cron logs: %w", err)
+		}
+		if len(history.Logs) > 0 && history.Logs[0].CompletedAt != "" {
+			if history.Logs[0].VerifyStatus != "ok" {
+				return fmt.Errorf("expected scheduled verification to pass: %s", output)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("scheduled run did not finish: %s", output)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if output, err = h.runCLI("cron", "logs"); err != nil || !strings.Contains(output, "VERIFY") {
+		return fmt.Errorf("missing VERIFY column: %s (error: %v)", output, err)
+	}
+
 	log.Println("Step 6: The sentinel must not leak into the per-instance cron listing")
 	// A snapshot rides the shared task queue under a sentinel name. That name is
 	// deliberately unrepresentable as an instance, so it must never surface where

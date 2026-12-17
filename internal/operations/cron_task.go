@@ -52,12 +52,17 @@ func (op *CronTaskOp) Execute(ctx context.Context) error {
 	op.reporter = newCronRunReporter(op.deps, op.instanceName,
 		fmt.Sprintf("instance %q", op.instanceName), "Backup")
 
-	cronLog, err := op.deps.Store.Cron.CreateLog(op.instanceName)
+	cronLog, err := op.deps.Store.Cron.StartScheduledRun(op.instanceName)
 	if err != nil {
 		return fmt.Errorf("creating cron log: %w", err)
 	}
 
+	if cronLog == nil {
+		log.Printf("Skipping queued task for %s because its schedule was paused or removed", op.instanceName)
+		return nil
+	}
 	op.cronLogID = cronLog.ID
+	op.backupID = 0
 	log.Printf("Starting cron task for instance %s (log ID: %d)", op.instanceName, op.cronLogID)
 
 	if err := op.runBackup(ctx); err != nil {

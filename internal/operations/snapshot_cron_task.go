@@ -8,6 +8,7 @@ import (
 	"time"
 
 	s3service "github.com/andrianbdn/oddk/internal/services/s3"
+	"github.com/andrianbdn/oddk/internal/store/cron"
 	snapshotstore "github.com/andrianbdn/oddk/internal/store/snapshot"
 )
 
@@ -18,7 +19,7 @@ import (
 // tracker dedups by name and cron_logs.instance_name is NOT NULL. '*' cannot
 // appear in a real instance name (letters, digits, '-' and '_' only, per
 // util.ValidateInstanceName), so this can never collide with one.
-const SnapshotCronInstance = "*snapshot*"
+const SnapshotCronInstance = cron.SnapshotInstance
 
 // minRetainedSnapshots is the floor age-based retention may never cross.
 //
@@ -36,8 +37,7 @@ const minRetainedSnapshots = 2
 // It reuses cron_logs rather than introducing a parallel table, so snapshots
 // inherit the audit trail and the 365-day retention sweep that already exist —
 // and so a crashed attempt leaves evidence instead of only a reclaimed staging
-// directory. The four phase columns line up: backup -> snapshot, upload,
-// cleanup -> local retention, remote_cleanup -> offsite retention.
+// directory. Verification checks the copies left after retention.
 type SnapshotCronTaskOp struct {
 	deps       *Dependencies
 	backupDir  string
@@ -54,19 +54,46 @@ func (op *SnapshotCronTaskOp) Name() string { return "SnapshotCronTask" }
 
 func (op *SnapshotCronTaskOp) Type() OpType { return OpTypeWrite }
 
+// RunScheduledSnapshot keeps capture, retention and all log updates serialized.
+// The read-only scrub may take hours across a large archive set. It tolerates
+// concurrent removals just like manual verify, so let other writers proceed.
+// The cron queue and the executor's drain both track the entire run.
+func (e *Executor) RunScheduledSnapshot(ctx context.Context, deps *Dependencies, backupDir string) error {
+	op := NewSnapshotCronTaskOp(deps, backupDir)
+	return e.Execute(ctx, &genericOp{
+		name: op.Name(), typ: OpTypeWrite,
+		fn: func(ctx context.Context) error {
+			return op.run(ctx, func(ctx context.Context) error {
+				e.mu.Unlock()
+				defer e.mu.Lock()
+				return op.verifyRetained(ctx)
+			})
+		},
+	})
+}
+
 // Execute runs every phase, recording each and never aborting the chain on a
 // phase failure — retention must still run on a night the capture failed, or a
 // broken snapshot job would also silently stop pruning.
 func (op *SnapshotCronTaskOp) Execute(ctx context.Context) error {
+	return op.run(ctx, op.verifyRetained)
+}
+
+func (op *SnapshotCronTaskOp) run(ctx context.Context, verify func(context.Context) error) error {
 	// Sample the previous run BEFORE creating this run's row, or the "previous
 	// run" the reporter finds is this one.
 	op.reporter = newCronRunReporter(op.deps, SnapshotCronInstance, "the whole deployment", "Snapshot")
 
-	cronLog, err := op.deps.Store.Cron.CreateLog(SnapshotCronInstance)
+	cronLog, err := op.deps.Store.Cron.StartScheduledRun(SnapshotCronInstance)
 	if err != nil {
 		return fmt.Errorf("creating snapshot cron log: %w", err)
 	}
+	if cronLog == nil {
+		log.Printf("Skipping queued task for %s because its schedule was paused or removed", SnapshotCronInstance)
+		return nil
+	}
 	op.cronLogID = cronLog.ID
+	op.snapshotID = 0
 	log.Printf("Starting scheduled snapshot (log ID: %d)", op.cronLogID)
 
 	if err := op.runSnapshot(ctx); err != nil {
@@ -81,7 +108,7 @@ func (op *SnapshotCronTaskOp) Execute(ctx context.Context) error {
 	// the newest restore point for every other instance, and leaving its only
 	// copy on the host is exactly backwards — the host is the thing offsite
 	// copies exist to survive. runSnapshot sets snapshotID whenever an archive
-	// was produced, which is the difference between "partial" and "nothing".
+	// was catalogued. An unindexed archive cannot be shipped by ID.
 	if op.snapshotID != 0 {
 		if err := op.runUpload(ctx); err != nil {
 			op.phase("backup_upload", "fail", err)
@@ -108,6 +135,17 @@ func (op *SnapshotCronTaskOp) Execute(ctx context.Context) error {
 		op.phase("backup_remote_cleanup", "ok", nil)
 	}
 
+	// Mark the read before releasing the writer. On a restart, reconciliation
+	// can distinguish an interrupted scrub from a failed capture or a pre-023 run.
+	if err := op.deps.Store.Cron.UpdateLog(op.cronLogID, map[string]any{"verify_status": "running"}); err != nil {
+		log.Printf("Warning: could not record verification start for run %d: %v", op.cronLogID, err)
+	}
+	if err := verify(ctx); err != nil {
+		op.phase("verify", "fail", err)
+	} else {
+		op.phase("verify", "ok", nil)
+	}
+
 	if err := op.deps.Store.Cron.CompleteLog(op.cronLogID); err != nil {
 		log.Printf("Warning: could not complete snapshot cron log %d: %v", op.cronLogID, err)
 	}
@@ -121,19 +159,15 @@ func (op *SnapshotCronTaskOp) Execute(ctx context.Context) error {
 // phase records one phase's outcome on the cron log, and on the run reporter
 // that decides whether the operator hears about this run.
 func (op *SnapshotCronTaskOp) phase(name, status string, cause error) {
-	op.set(name+"_status", status)
-	op.set(name+"_finished_at", time.Now().UTC())
+	updates := map[string]any{name + "_status": status, name + "_finished_at": time.Now().UTC()}
 	if cause != nil {
-		op.set(name+"_error", cause.Error())
+		updates[name+"_error"] = cause.Error()
+	}
+	if err := op.deps.Store.Cron.UpdateLog(op.cronLogID, updates); err != nil {
+		log.Printf("Warning: could not update snapshot cron log %d (%s): %v", op.cronLogID, name, err)
 	}
 	if op.reporter != nil {
 		op.reporter.record(name, status, cause)
-	}
-}
-
-func (op *SnapshotCronTaskOp) set(column string, value any) {
-	if err := op.deps.Store.Cron.UpdateLog(op.cronLogID, map[string]any{column: value}); err != nil {
-		log.Printf("Warning: could not update snapshot cron log %d (%s): %v", op.cronLogID, column, err)
 	}
 }
 
@@ -453,6 +487,42 @@ func (op *SnapshotCronTaskOp) runRemoteCleanup(ctx context.Context) error {
 	}
 	if deleted > 0 {
 		log.Printf("Snapshot remote cleanup: removed %d archive(s) older than %d days", deleted, plan.CleanupRemoteDays)
+	}
+	return nil
+}
+
+// verifyRetained checks all surviving copies, even on a failed capture.
+// Log each problem but bound the size of cron history and notifications.
+func (op *SnapshotCronTaskOp) verifyRetained(ctx context.Context) error {
+	records, err := op.deps.Store.Snapshot.List()
+	if err != nil {
+		return fmt.Errorf("list snapshots for verification: %w", err)
+	}
+	var remote snapshotVerifyRemote
+	var first string
+	var problems int
+	for _, rec := range records {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("snapshot verification stopped: %w", err)
+		}
+		result := verifySnapshotRecord(ctx, op.deps, rec, false, &remote)
+		for _, check := range []*SnapshotCopyCheck{result.Local, result.Remote} {
+			if !check.Problem() {
+				continue
+			}
+			message := fmt.Sprintf("snapshot %d (%s) %s: %s", rec.ID, check.Location, check.Status, check.Detail)
+			log.Printf("Snapshot verification failed: %s", message)
+			if problems == 0 {
+				first = message
+			}
+			problems++
+		}
+	}
+	if problems == 1 {
+		return fmt.Errorf("verification failed for %s", first)
+	}
+	if problems > 1 {
+		return fmt.Errorf("verification failed for %d stored copies, including %s. Run 'oddk snapshot verify --all' for details", problems, first)
 	}
 	return nil
 }

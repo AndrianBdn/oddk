@@ -35,4 +35,12 @@ type CronLog struct {
 	BackupRemoteCleanupStatus     *string           `db:"backup_remote_cleanup_status" json:"backupRemoteCleanupStatus,omitempty"`
 	BackupRemoteCleanupFinishedAt *rfc3339time.Time `db:"backup_remote_cleanup_finished_at" json:"backupRemoteCleanupFinishedAt,omitempty"`
 	BackupRemoteCleanupError      *string           `db:"backup_remote_cleanup_error" json:"backupRemoteCleanupError,omitempty"`
+	VerifyStatus                  *string           `db:"verify_status" json:"verifyStatus,omitempty"`
+	VerifyFinishedAt              *rfc3339time.Time `db:"verify_finished_at" json:"verifyFinishedAt,omitempty"`
+	VerifyError                   *string           `db:"verify_error" json:"verifyError,omitempty"`
+}
+
+// PhaseFailed is shared by the CLI failure filter and recovery notifications.
+func PhaseFailed(status *string) bool {
+	return status != nil && (*status == "fail" || *status == "interrupted")
 }

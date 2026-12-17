@@ -31,6 +31,9 @@ const (
 type Executor struct {
 	mu      sync.Mutex
 	closing atomic.Bool
+	// A scheduled verification releases mu between writes. Drain must
+	// still wait for the read and the final log update.
+	active sync.RWMutex
 }
 
 // NewExecutor creates a new operation executor
@@ -56,6 +59,8 @@ func (e *Executor) Execute(ctx context.Context, op Operation) error {
 		return fmt.Errorf("daemon is shutting down, not starting operation %s", op.Name())
 	}
 
+	e.active.RLock()
+	defer e.active.RUnlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -138,8 +143,8 @@ func (e *Executor) Drain(ctx context.Context) error {
 	go func() {
 		// Acquiring the lock IS the wait: it can only be taken once the
 		// in-flight operation has released it.
-		e.mu.Lock()
-		e.mu.Unlock() //nolint:staticcheck // empty critical section is the point
+		e.active.Lock()
+		e.active.Unlock() //nolint:staticcheck // empty critical section is the point
 		close(idle)
 	}()
 

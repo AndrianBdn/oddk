@@ -127,6 +127,36 @@ func (s *CronStore) GetAllPlans() ([]*CronPlan, error) {
 	return plans, err
 }
 
+// SnapshotInstance cannot collide with a valid instance name.
+const SnapshotInstance = "*snapshot*"
+
+// StartScheduledRun admits a queued task only if its plan is still active.
+// The pause handlers can run while a task waits for the executor. Checking
+// the plan and inserting the log in one SQLite statement makes the order
+// unambiguous: a pause before this point skips the entire job, and a pause
+// afterwards leaves an already started run alone. A skip consumes no slot.
+func (s *CronStore) StartScheduledRun(instanceName string) (*CronLog, error) {
+	run := &CronLog{InstanceName: instanceName, StartedAt: rfc3339time.Now()}
+	const backup = `INSERT INTO cron_logs (instance_name, started_at)
+		SELECT instance_name, ? FROM cron_plans
+		WHERE instance_name = ? AND paused_at IS NULL RETURNING id`
+	const snapshot = `INSERT INTO cron_logs (instance_name, started_at)
+		SELECT ?, ? FROM snapshot_plans WHERE paused_at IS NULL RETURNING id`
+	var err error
+	if instanceName == SnapshotInstance {
+		err = s.db.QueryRow(snapshot, instanceName, run.StartedAt).Scan(&run.ID)
+	} else {
+		err = s.db.QueryRow(backup, run.StartedAt, instanceName).Scan(&run.ID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("start scheduled run: %w", err)
+	}
+	return run, nil
+}
+
 func (s *CronStore) CreateLog(instanceName string) (*CronLog, error) {
 	startedAt := rfc3339time.Now()
 	result, err := s.db.Exec(`
@@ -307,7 +337,11 @@ func (s *CronStore) MarkInterruptedRuns(instanceName string) (int64, error) {
 		UPDATE cron_logs
 		SET completed_at = ?,
 		    backup_status = COALESCE(backup_status, 'interrupted'),
-		    backup_error = COALESCE(backup_error, 'daemon stopped before this run finished')
+		    backup_error = CASE WHEN backup_status IS NULL
+		        THEN COALESCE(backup_error, 'daemon stopped before this run finished') ELSE backup_error END,
+		    verify_status = CASE WHEN verify_status = 'running' THEN 'interrupted' ELSE verify_status END,
+		    verify_error = CASE WHEN verify_status = 'running'
+		        THEN 'daemon stopped during snapshot verification' ELSE verify_error END
 		WHERE instance_name = ? AND completed_at IS NULL
 	`, now, instanceName)
 	if err != nil {

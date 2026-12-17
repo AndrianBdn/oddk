@@ -11,9 +11,23 @@ import (
 	"github.com/andrianbdn/oddk/internal/store/cron"
 )
 
+// archiveCatalogueError distinguishes an unindexed file from both a failed
+// archive write and a catalogued, degraded capture.
+type archiveCatalogueError struct {
+	path string
+	err  error
+}
+
+func (e *archiveCatalogueError) Error() string {
+	return fmt.Sprintf("archive saved at %s but could not be recorded in the catalogue: %v. "+
+		"Keep this file safe. Automatic upload and retention cannot manage it.", e.path, e.err)
+}
+
+func (e *archiveCatalogueError) Unwrap() error { return e.err }
+
 // cronPhaseFailure is one failed phase of a scheduled run.
 type cronPhaseFailure struct {
-	Phase string // "backup", "backup_upload", "backup_cleanup", "backup_remote_cleanup"
+	Phase string // cron_logs column prefix
 	Err   error
 }
 
@@ -58,7 +72,7 @@ type cronRunReporter struct {
 }
 
 // newCronRunReporter samples the previous run's outcome. Call it before
-// CreateLog, or the "previous run" it finds is this one.
+// StartScheduledRun, or the "previous run" it finds is this one.
 func newCronRunReporter(deps *Dependencies, key, label, what string) *cronRunReporter {
 	r := &cronRunReporter{deps: deps, key: key, label: label, what: what}
 
@@ -92,15 +106,14 @@ func (r *cronRunReporter) noteArchive() {
 // a recovery notice when the previous run failed and this one did not.
 //
 // One per run, not one per phase — a night where the capture, the upload and
-// both cleanups fail is one problem, and four messages for it is how an operator
-// learns to filter the channel.
+// verification all fail needs one summary.
 func (r *cronRunReporter) finish(ctx context.Context) {
 	switch {
 	case len(r.failures) > 0:
 		r.notify(ctx, fmt.Sprintf("ODDK Scheduled %s Failed", r.what), r.failureBody())
 	case r.previousRunFailed:
 		r.notify(ctx, fmt.Sprintf("ODDK Scheduled %s Recovered", r.what),
-			fmt.Sprintf("The scheduled %s for %s completed successfully.\n\nThe previous run had failed; no action is needed.",
+			fmt.Sprintf("The scheduled %s for %s completed successfully.\n\nThe previous run had failed.",
 				strings.ToLower(r.what), r.label))
 	}
 }
@@ -121,6 +134,8 @@ func (r *cronRunReporter) failureBody() string {
 	// Every phase runs even when an earlier one failed, so a capture failure
 	// does not imply retention was skipped. Say which is which.
 	switch {
+	case r.catalogueFailed():
+		// The error already gives the path and the action to take.
 	case r.capturedNothing():
 		fmt.Fprintf(&b, "\nNO NEW ARCHIVE WAS PRODUCED by this run. Existing archives are untouched, and\n"+
 			"retention keeps the newest ones regardless of age, so there is still something to\n"+
@@ -134,6 +149,15 @@ func (r *cronRunReporter) failureBody() string {
 
 	fmt.Fprintf(&b, "\nSee 'oddk cron logs' for the full run history, or the daemon log for detail.")
 	return b.String()
+}
+
+func (r *cronRunReporter) catalogueFailed() bool {
+	for _, f := range r.failures {
+		if _, ok := errors.AsType[*archiveCatalogueError](f.Err); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // captureFailed reports whether the phase that produces the archive failed.
@@ -185,6 +209,8 @@ func cronPhaseLabel(phase string) string {
 		return "offsite upload"
 	case "backup_cleanup":
 		return "local retention"
+	case "verify":
+		return "snapshot verification"
 	case "backup_remote_cleanup":
 		return "offsite retention"
 	default:
@@ -201,7 +227,7 @@ func cronLogFailed(l *cron.CronLog) bool {
 	}
 	statuses := []*string{
 		l.BackupStatus, l.BackupUploadStatus,
-		l.BackupCleanupStatus, l.BackupRemoteCleanupStatus,
+		l.BackupCleanupStatus, l.BackupRemoteCleanupStatus, l.VerifyStatus,
 	}
 	recorded := false
 	for _, s := range statuses {
@@ -209,7 +235,7 @@ func cronLogFailed(l *cron.CronLog) bool {
 			continue
 		}
 		recorded = true
-		if *s == "fail" {
+		if cron.PhaseFailed(s) {
 			return true
 		}
 	}

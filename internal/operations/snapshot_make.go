@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -356,16 +357,7 @@ func MakeSnapshot(ctx context.Context, deps *Dependencies, params *MakeSnapshotP
 		CommentStr:        params.Comment,
 		SHA256Str:         written.SHA256,
 	}
-	if err := deps.Store.Snapshot.RecordSnapshot(record); err != nil {
-		// The archive is on disk and usable; failing the whole operation would
-		// discard a good snapshot over a bookkeeping error. Surface it loudly
-		// instead — retention and upload work off the catalogue, so an
-		// unrecorded snapshot will not be pruned or shipped.
-		log.Printf("WARNING: snapshot %s was created but could not be recorded in the catalogue: %v", archivePath, err)
-	}
-
-	return &MakeSnapshotResult{
-		ID:                record.ID,
+	result := &MakeSnapshotResult{
 		Path:              archivePath,
 		Size:              size,
 		SHA256:            written.SHA256,
@@ -375,7 +367,14 @@ func MakeSnapshot(ctx context.Context, deps *Dependencies, params *MakeSnapshotP
 		InstancesWithData: withData,
 		ConfigOnly:        len(entries) - withData,
 		CaptureFailures:   captureFailures,
-	}, nil
+	}
+	if err := deps.Store.Snapshot.RecordSnapshot(record); err != nil {
+		// The verified file survives even if SQLite cannot index it. Preserve
+		// any capture failures too, so nobody assumes this is a full restore point.
+		return nil, errors.Join(&archiveCatalogueError{archivePath, err}, result.CaptureFailureError())
+	}
+	result.ID = record.ID
+	return result, nil
 }
 
 // captureAction is how stageAllInstances should capture one instance.

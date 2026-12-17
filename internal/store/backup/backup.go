@@ -40,19 +40,17 @@ func (s *BackupStore) RecordBackup(record *BackupRecord) error {
 		record.SHA256 = sql.NullString{String: record.SHA256Str, Valid: true}
 	}
 
-	result, err := s.db.Exec(`
+	// RETURNING ties the ID to this insert. LastInsertId can still name
+	// a previous row if SQLite ignores the insert.
+	var id int
+	err := s.db.QueryRow(`
 		INSERT INTO backup_history (instance_name, timestamp, size, local_location, remote_location, status, comment, created_at, sha256)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, record.InstanceName, record.Timestamp, record.Size, record.LocalLocation, record.RemoteLocation, record.Status, record.Comment, record.CreatedAt, record.SHA256)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+	`, record.InstanceName, record.Timestamp, record.Size, record.LocalLocation, record.RemoteLocation, record.Status, record.Comment, record.CreatedAt, record.SHA256).Scan(&id)
 	if err != nil {
 		return fmt.Errorf("insert backup record: %w", err)
 	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		return fmt.Errorf("get backup ID: %w", err)
-	}
-	record.ID = int(id)
+	record.ID = id
 
 	return nil
 }

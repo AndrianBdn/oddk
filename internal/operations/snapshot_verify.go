@@ -87,6 +87,12 @@ func VerifySnapshot(ctx context.Context, deps *Dependencies, id int, deep bool) 
 		return nil, operr.NotFoundf("snapshot %d not found", id)
 	}
 
+	return verifySnapshotRecord(ctx, deps, record, deep, &snapshotVerifyRemote{}), nil
+}
+
+// verifySnapshotRecord also checks rows from one scheduled catalogue listing.
+// Re-read only on a problem, to reconcile a concurrent manual removal.
+func verifySnapshotRecord(ctx context.Context, deps *Dependencies, record *snapshotstore.Record, deep bool, remote *snapshotVerifyRemote) *VerifySnapshotResult {
 	result := &VerifySnapshotResult{
 		ID:              record.ID,
 		Filename:        record.Filename,
@@ -98,19 +104,19 @@ func VerifySnapshot(ctx context.Context, deps *Dependencies, id int, deep bool) 
 		result.Local = &check
 	}
 	if record.RemotePath != "" {
-		check := verifyRemoteSnapshotCopy(ctx, deps, record.RemotePath, record.SHA256Str, record.Size, deep)
+		check := remote.check(ctx, deps, record.RemotePath, record.SHA256Str, record.Size, deep)
 		result.Remote = &check
 	}
 
 	// Only a problem is worth a second look at the catalogue.
 	if result.Local.Problem() || result.Remote.Problem() {
-		if now, err := deps.Store.Snapshot.Get(id); err == nil {
+		if now, err := deps.Store.Snapshot.Get(record.ID); err == nil {
 			settleRemovedCopies(result, record, now)
 		}
 	}
 
 	result.OK = !result.Local.Problem() && !result.Remote.Problem()
-	return result, nil
+	return result
 }
 
 // settleRemovedCopies turns a problem into CopyRemoved when the catalogue,
@@ -160,34 +166,48 @@ func verifyLocalSnapshotCopy(ctx context.Context, c *compression.Compressor, pat
 	return check
 }
 
-// verifyRemoteSnapshotCopy checks the S3 copy at location: by HEAD, or with
-// deep by streaming it through the verifier.
-func verifyRemoteSnapshotCopy(ctx context.Context, deps *Dependencies, location, wantSHA256 string, wantSize int64, deep bool) SnapshotCopyCheck {
-	check := SnapshotCopyCheck{Location: location, Status: CopyUnchecked}
+// A scheduled pass uses a single client and credential chain for all HEADs.
+// Local-only snapshots never need to read offsite settings.
+type snapshotVerifyRemote struct {
+	client *s3service.Client
+	bucket string
+	err    error
+}
 
+func (v *snapshotVerifyRemote) init(ctx context.Context, deps *Dependencies) error {
 	settings, err := GetActiveOffsiteSettingsDecrypted(deps)
 	if err != nil {
-		check.Detail = fmt.Sprintf("read offsite settings: %v", err)
-		return check
+		return fmt.Errorf("read offsite settings: %w", err)
 	}
 	if settings == nil {
-		check.Detail = "offsite is not configured, so the S3 copy cannot be reached"
+		return errors.New("offsite is not configured, so the S3 copy cannot be reached")
+	}
+	v.bucket = settings.Bucket
+	v.client, err = s3service.NewClientForAbsoluteKeys(ctx, settings)
+	if err != nil {
+		return fmt.Errorf("create S3 client: %w", err)
+	}
+	return nil
+}
+
+func (v *snapshotVerifyRemote) check(ctx context.Context, deps *Dependencies, location, wantSHA256 string, wantSize int64, deep bool) SnapshotCopyCheck {
+	check := SnapshotCopyCheck{Location: location, Status: CopyUnchecked}
+	if v.client == nil && v.err == nil {
+		v.err = v.init(ctx, deps)
+	}
+	if v.err != nil {
+		check.Detail = v.err.Error()
 		return check
 	}
-	key, err := parseRemoteS3Location(location, settings.Bucket)
+	key, err := parseRemoteS3Location(location, v.bucket)
 	if err != nil {
 		check.Detail = err.Error()
 		return check
 	}
-	client, err := s3service.NewClientForAbsoluteKeys(ctx, settings)
-	if err != nil {
-		check.Detail = fmt.Sprintf("create S3 client: %v", err)
-		return check
-	}
-	return checkRemoteObject(ctx, deps.Archives, client, key, check, wantSHA256, wantSize, deep)
+	return checkRemoteObject(ctx, deps.Archives, v.client, key, check, wantSHA256, wantSize, deep)
 }
 
-// checkRemoteObject is verifyRemoteSnapshotCopy past the settings lookup, so it
+// checkRemoteObject handles HEAD and optional full verification, so it
 // can be tested against a stub S3 server.
 func checkRemoteObject(ctx context.Context, c *compression.Compressor, client *s3service.Client, key string, check SnapshotCopyCheck, wantSHA256 string, wantSize int64, deep bool) SnapshotCopyCheck {
 	info, err := client.StatFile(ctx, key)

@@ -11,6 +11,30 @@ the commit that made it.
 Versions are `0.1.x`: during development every release bumps the patch number,
 whether it carries a feature, a fix or a refactor.
 
+## v0.1.99 — 2026-12-17
+
+### Added
+
+- **Scheduled snapshots now verify retained copies after cleanup.** Each
+  run reads every catalogued local snapshot in full and checks the existence
+  and size of each S3 copy with a HEAD request. Budget for the extra disk
+  reads on large deployments. To check S3 contents as well, run
+  `oddk snapshot verify --all --deep`.
+- The new **VERIFY** column in `oddk cron logs` reports problems separately
+  from capture and upload. A failed check appears in `--failures` and in the
+  scheduled run's notification. Earlier runs and legacy backups have no
+  verification result.
+
+### Fixed
+
+- **Pausing or removing a schedule stops a queued run** before it can
+  capture, upload or prune archives. A run that has already started finishes
+  normally. This applies to snapshots and per-instance backups.
+- **A failed catalogue write now fails the command or scheduled capture.**
+  ODDK keeps the archive and reports its path. Protect that file separately
+  because automatic upload and retention cannot manage it. A major upgrade
+  stops before replacing the cluster if it cannot record its rollback backup.
+
 ## v0.1.98 — 2026-12-16
 
 ### Security

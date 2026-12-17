@@ -338,6 +338,21 @@ oddk cron logs --failures     # only runs with a failed phase
 oddk cron logs --instance app
 ```
 
+Pausing or removing a schedule also stops jobs that are still waiting to
+start. A run that already has a log entry finishes normally.
+
+**Scheduled verification** runs after retention, even if the new capture
+failed. Each run reads every remaining catalogued local snapshot in full and
+checks S3 object sizes with HEAD requests. Allow for the extra disk reads.
+The `VERIFY` column in `oddk cron logs` shows the result. Use
+`oddk snapshot verify --all` to see each copy, or add `--deep` to check
+the S3 contents too.
+
+If ODDK writes an archive but cannot record it in the catalogue, the
+command or scheduled capture fails and reports the file's path. Keep the
+file safe. Automatic uploads, verification and retention depend on the
+catalogue and will skip that file.
+
 **One instance failing does not cost the others their archive.** If an instance
 cannot be captured — its server is unreachable, its stored password no longer
 authenticates, PostgreSQL is out of WAL senders, its container has vanished — that

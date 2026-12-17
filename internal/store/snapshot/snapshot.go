@@ -157,20 +157,19 @@ func (s *SnapshotStore) RecordSnapshot(rec *Record) error {
 		digest = sql.NullString{String: rec.SHA256Str, Valid: true}
 	}
 
-	result, err := s.db.Exec(`
+	// RETURNING ties the ID to this insert. LastInsertId can still name
+	// a previous row if SQLite ignores the insert.
+	var id int
+	err := s.db.QueryRow(`
 		INSERT INTO snapshot_history
 			(filename, created_at, size, status, instances_with_data, config_only, format, instances_json, local_location, remote_location, comment, sha256)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
 	`, rec.Filename, rec.CreatedAt, rec.Size, rec.Status,
-		rec.InstancesWithData, rec.ConfigOnly, format, instancesJSON, local, rec.RemoteLocation, comment, digest)
+		rec.InstancesWithData, rec.ConfigOnly, format, instancesJSON, local, rec.RemoteLocation, comment, digest).Scan(&id)
 	if err != nil {
 		return fmt.Errorf("record snapshot: %w", err)
 	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return fmt.Errorf("read snapshot record id: %w", err)
-	}
-	rec.ID = int(id)
+	rec.ID = id
 	rec.LocalLocation = local
 	rec.Comment = comment
 	rec.SHA256 = digest

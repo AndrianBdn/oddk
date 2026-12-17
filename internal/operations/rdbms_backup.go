@@ -86,7 +86,10 @@ func BackupRDBMS(ctx context.Context, deps *Dependencies, params *BackupRDBMSPar
 	}
 
 	// 3. Record backup in database
-	record := recordBackup(deps, params, archivePath, written, timestamp)
+	record, err := recordBackup(deps, params, archivePath, written, timestamp)
+	if err != nil {
+		return nil, err
+	}
 
 	return &BackupRDBMSResult{
 		BackupID:   record.ID,
@@ -174,9 +177,8 @@ func dumpAllDatabases(ctx context.Context, deps *Dependencies, instance *instanc
 	return nil
 }
 
-// recordBackup stores the backup record; a store failure is logged but does
-// not fail the backup (the archive itself is complete on disk).
-func recordBackup(deps *Dependencies, params *BackupRDBMSParams, archivePath string, written compression.Written, timestamp time.Time) *backup.BackupRecord {
+// An upgrade needs a catalogued rollback backup before it can remove the volume.
+func recordBackup(deps *Dependencies, params *BackupRDBMSParams, archivePath string, written compression.Written, timestamp time.Time) (*backup.BackupRecord, error) {
 	record := &backup.BackupRecord{
 		InstanceName: params.Name,
 		Timestamp:    rfc3339time.Time{Time: timestamp},
@@ -190,9 +192,9 @@ func recordBackup(deps *Dependencies, params *BackupRDBMSParams, archivePath str
 		record.CommentStr = params.Comment
 	}
 	if err := deps.Store.Backup.RecordBackup(record); err != nil {
-		fmt.Printf("Warning: failed to record backup in database: %v\n", err)
+		return nil, &archiveCatalogueError{archivePath, err}
 	}
-	return record
+	return record, nil
 }
 
 func backupGlobals(ctx context.Context, deps *Dependencies, instance *instances.RDBMSInstance, password, outputPath string) error {
