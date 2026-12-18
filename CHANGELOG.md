@@ -11,6 +11,71 @@ the commit that made it.
 Versions are `0.1.x`: during development every release bumps the patch number,
 whether it carries a feature, a fix or a refactor.
 
+## v0.1.102 — 2026-12-18
+
+### Changed
+
+- New PITR streams force a WAL switch every five minutes by default.
+  Completed segments still ship on the five-second polling cycle. Lag
+  alerts allow two minutes beyond the configured interval.
+- Scheduled cleanup follows local and S3 snapshot retention separately.
+  Restores fetch older WAL from S3 after local expiry.
+- `pitr status` shows the recovery window, storage by tier, pending uploads
+  and 24-hour WAL compression and S3 upload totals. Counters start at upgrade.
+- `snapshot restore-instance --instance app --to <timestamp>` selects the
+  latest catalogued base with continuous WAL through the target. Explicit
+  archive sources still work.
+
+**Action** — Existing streams keep their one-minute interval. To switch one
+to five minutes, run `oddk pitr enable app --archive-interval 5m`. The change
+preserves the stream and its existing bases. Upgrade the daemon and CLI
+together. After the database migration, a v0.1.101 or earlier binary cannot
+read the new WAL catalogue. Do not roll back the binary in place.
+
+### Fixed
+
+- Cleanup queues missing or truncated S3 WAL for repair and keeps processing
+  other segments. Retired streams release S3 WAL when their last offsite
+  base and snapshot upload retry window have expired.
+- Automatic restore rejects empty archive selectors and requires an explicit
+  archive for a different active stream or a base older than the live instance.
+  Status and automatic restore exclude known inaccessible S3-only coverage.
+- Missing first heartbeats trigger a warning after three minutes even when
+  the configured interval is longer.
+
+## v0.1.101 — 2026-12-18
+
+### Fixed
+
+- PITR now archives the final WAL segment in the base backup again once
+  it is complete. Under concurrent writes, a padded partial segment could
+  stop recovery before the requested time. A stream with a recorded WAL
+  capture failure no longer marks new snapshots as PITR bases.
+- Pending S3 uploads continue after PITR is disabled or the instance is
+  replaced or destroyed. Check `oddk checklist` for outstanding uploads.
+  Expired WAL in a former bucket or endpoint requires manual removal.
+  Cleanup continues locally and on other streams.
+- **Action** — If you used PITR on v0.1.100, take a fresh live physical
+  snapshot and run `oddk pitr flush <instance>`. The fix cannot reconstruct
+  missing WAL in an older base. Ordinary snapshot restores still work.
+
+## v0.1.100 — 2026-12-17
+
+### Added
+
+- **Opt-in point-in-time recovery** for PostgreSQL 14+ primaries with
+  standard 16 MiB WAL segments. `oddk snapshot restore-instance --to`
+  replays encrypted WAL from a live physical snapshot and verifies the
+  recovered cluster before replacing the original. WAL ships to the
+  configured S3 prefix and follows snapshot retention. Health checks
+  report stalled shipping.
+- **Action** — To opt in, run `oddk pitr enable <instance>`, take a
+  physical snapshot and check `oddk pitr status <instance>`. Existing
+  snapshots remain usable for ordinary restores. Allow extra disk and
+  transfer capacity, keep physical snapshots scheduled and size
+  `wal_keep_size` for outages. Re-enable PITR and take a new base after
+  replacing or upgrading a cluster. See the [recovery guide](README.md#point-in-time-recovery-pitr).
+
 ## v0.1.99 — 2026-12-17
 
 ### Added

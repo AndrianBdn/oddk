@@ -659,10 +659,8 @@ func ExecuteSnapshotApply(ctx context.Context, plan *SnapshotApplyPlan, progress
 	if _, err := os.Stat(stagedDB); err != nil {
 		return nil, appendNoChanges(fmt.Errorf("inspect staged oddk.db: %w", err))
 	}
-	if !params.NoPauseSchedules {
-		if err := pauseStagedSchedules(stagedDB, plan.MasterKey, result); err != nil {
-			return nil, appendNoChanges(err)
-		}
+	if err := prepareStagedSchedules(stagedDB, plan.MasterKey, result, params.NoPauseSchedules); err != nil {
+		return nil, appendNoChanges(err)
 	}
 	stamp := time.Now().UTC().Format("20060102150405")
 
@@ -1265,15 +1263,19 @@ func checkLocaleProviders(extractedDir string, instances []*InstanceMeta) error 
 	return nil
 }
 
-// pauseStagedSchedules operates on the extracted copy only. copyFile installs
+// prepareStagedSchedules operates on the extracted copy only. copyFile installs
 // just oddk.db, so ensure SQLite has flushed any WAL changes into that file.
-func pauseStagedSchedules(stagedDB string, masterKey []byte, result *SnapshotApplyResult) error {
+func prepareStagedSchedules(stagedDB string, masterKey []byte, result *SnapshotApplyResult, noPause bool) error {
 	st, err := store.NewStore(stagedDB, filepath.Dir(stagedDB), masterKey)
 	if err != nil {
 		return fmt.Errorf("open staged store: %w", err)
 	}
 	defer func() { _ = st.Sqlx.Close() }()
-	result.SnapshotCronPaused, result.BackupCronsPaused, err = pauseRestoredSchedules(st, false)
+	// A restored host must never append to or prune the source's WAL stream.
+	if _, err = st.Sqlx.Exec("DELETE FROM pitr_streams; DELETE FROM pitr_segments; DELETE FROM pitr_destinations; DELETE FROM pitr_activity"); err != nil {
+		return fmt.Errorf("clear source WAL ownership: %w", err)
+	}
+	result.SnapshotCronPaused, result.BackupCronsPaused, err = pauseRestoredSchedules(st, noPause)
 	if err != nil {
 		return err
 	}

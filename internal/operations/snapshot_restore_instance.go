@@ -30,6 +30,8 @@ import (
 // (for executor serialization and health-check pausing) and touches neither the
 // live oddk.db's other rows nor the live master.key.
 type RestoreInstanceParams struct {
+	Target       time.Time
+	Remote       *RemoteSnapshotSpec
 	ArchivePath  string
 	InstanceName string
 
@@ -59,16 +61,19 @@ type RestoreInstanceParams struct {
 
 // RestoreInstanceResult describes what was rebuilt.
 type RestoreInstanceResult struct {
-	Instance   string    `json:"instance"`
-	Created    bool      `json:"created"`
-	Replaced   bool      `json:"replaced"`
-	Databases  int       `json:"databases"`
-	SourceHost string    `json:"sourceHost"`
-	SnapshotAt time.Time `json:"snapshotAt"`
-	Port       int       `json:"port"`
-	CPUCores   int       `json:"cpuCores"`
-	RAMMB      int       `json:"ramMb"`
-	Image      string    `json:"image"`
+	SnapshotID   int       `json:"snapshotId,omitempty"`
+	RecoveredTo  time.Time `json:"recoveredTo,omitzero"`
+	PITRDisabled bool      `json:"pitrDisabled,omitempty"`
+	Instance     string    `json:"instance"`
+	Created      bool      `json:"created"`
+	Replaced     bool      `json:"replaced"`
+	Databases    int       `json:"databases"`
+	SourceHost   string    `json:"sourceHost"`
+	SnapshotAt   time.Time `json:"snapshotAt"`
+	Port         int       `json:"port"`
+	CPUCores     int       `json:"cpuCores"`
+	RAMMB        int       `json:"ramMb"`
+	Image        string    `json:"image"`
 
 	// Resized describes how the recorded size was fitted to this host (for
 	// example "8192 → 7762 MB"); empty when it fit as recorded. CPUCores and
@@ -138,6 +143,12 @@ func RestoreInstanceFromSnapshot(ctx context.Context, deps *Dependencies, params
 			"instance %q was captured configuration-only (%s), so the snapshot holds no data for it; restoring would create an empty cluster that looks healthy",
 			params.InstanceName, entrySkipReason(entry),
 		)
+	}
+
+	if !params.Target.IsZero() {
+		if err := validateRecoveryTarget(entry, params.Target); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Does it exist here? Decides create-vs-replace, and the port check below.
@@ -262,6 +273,15 @@ func RestoreInstanceFromSnapshot(ctx context.Context, deps *Dependencies, params
 	if err := checkParameterGroupFits(meta, parameterGroup); err != nil {
 		return nil, err
 	}
+	if !params.Target.IsZero() {
+		rebuilt, replayErr := replayWAL(ctx, deps, params, compressor, entry.PITR, manifest.OddkVersion, instanceRebuild{
+			meta: meta, parameters: parameterGroup.Parameters, password: password, instanceDir: instanceDir,
+		})
+		if replayErr != nil {
+			return nil, fmt.Errorf("PITR preflight (live cluster unchanged): %w", replayErr)
+		}
+		instanceDir = rebuilt
+	}
 	if meta.ParameterGroupDefinition != nil {
 		if exists, existsErr := deps.Store.Parameters.GroupExists(meta.ParameterGroup); existsErr == nil && !exists {
 			// The container is built from the INLINED definition, but the
@@ -290,6 +310,7 @@ func RestoreInstanceFromSnapshot(ctx context.Context, deps *Dependencies, params
 	}
 
 	result = &RestoreInstanceResult{
+		RecoveredTo:     params.Target,
 		Instance:        meta.Name,
 		Created:         existing == nil,
 		Replaced:        existing != nil,
@@ -306,6 +327,11 @@ func RestoreInstanceFromSnapshot(ctx context.Context, deps *Dependencies, params
 	}
 
 	// ---- Destructive from here ----
+
+	result.PITRDisabled, err = deps.Store.PITR.Disable(meta.Name)
+	if err != nil {
+		return nil, fmt.Errorf("retire previous WAL stream: %w", err)
+	}
 
 	// Mark restoring before any Docker work, and error on every failure path, so
 	// an interrupted restore cannot leave a half-built cluster that the health
@@ -348,7 +374,7 @@ func RestoreInstanceFromSnapshot(ctx context.Context, deps *Dependencies, params
 	// RecordSnapshot's catalogue write).
 	rowYoungerThanArchive := existing == nil || existing.CreatedAt.After(manifest.CreatedAt)
 	defer func() {
-		if err != nil || params.MasterKeyPath != "" || params.ForeignSource || !rowYoungerThanArchive {
+		if err != nil || !params.Target.IsZero() || params.MasterKeyPath != "" || params.ForeignSource || !rowYoungerThanArchive {
 			return
 		}
 		if backdateErr := deps.Store.Instances.BackdateCreatedAt(

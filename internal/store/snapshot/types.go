@@ -4,6 +4,7 @@ import (
 	"database/sql"
 
 	"github.com/andrianbdn/oddk/internal/rfc3339time"
+	"github.com/andrianbdn/oddk/internal/store/pitr"
 )
 
 // Plan is the deployment-wide snapshot schedule. There is at most one, enforced
@@ -99,6 +100,7 @@ type Record struct {
 // is configuration-only — a restore of that instance from this archive would
 // produce no database contents.
 type RecordInstance struct {
-	Name    string `json:"name"`
-	HasData bool   `json:"hasData"`
+	PITR    *pitr.Base `json:"pitr,omitempty"`
+	Name    string     `json:"name"`
+	HasData bool       `json:"hasData"`
 }

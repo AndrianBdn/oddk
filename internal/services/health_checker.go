@@ -347,12 +347,19 @@ func (hc *HealthChecker) performInstanceChecks(ctx context.Context) InstanceHeal
 			continue
 		}
 
-		if hc.checkInstanceHealth(ctx, freshInstance) {
-			result.HealthyInstances = append(result.HealthyInstances, freshInstance.Name)
-		} else {
-			result.BrokenInstances = append(result.BrokenInstances, freshInstance.Name)
-			// Collect all failure messages
-			failMessages = append(failMessages, fmt.Sprintf("pg_ping_failed:%s", freshInstance.Name))
+		pingOK := hc.checkInstanceHealth(ctx, freshInstance)
+		status, walErr := hc.store.PITR.Status(instance.Name)
+		walOK := walErr == nil && (status == nil || status.Problem == "")
+		if pingOK && walOK {
+			result.HealthyInstances = append(result.HealthyInstances, instance.Name)
+			continue
+		}
+		result.BrokenInstances = append(result.BrokenInstances, instance.Name)
+		if !pingOK {
+			failMessages = append(failMessages, "pg_ping_failed:"+instance.Name)
+		}
+		if !walOK {
+			failMessages = append(failMessages, "wal_archiving_failed:"+instance.Name)
 		}
 	}
 

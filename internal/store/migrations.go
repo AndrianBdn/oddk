@@ -38,6 +38,10 @@ func (s *Store) runAllMigrations() error {
 		{"021_schedule_pause", migration021SchedulePause},
 		{"022_archive_sha256", migration022ArchiveSHA256},
 		{"023_snapshot_verification", migration023SnapshotVerification},
+		{"024_pitr", migration024PITR},
+		{"025_pitr_destinations", migration025PITRDestinations},
+		{"026_pitr_archive_policy", migration026PITRArchivePolicy},
+		{"027_pitr_repairs", migration027PITRRepairs},
 	}
 
 	for _, m := range migrations {
@@ -658,6 +662,105 @@ func migration023SnapshotVerification(sqx *sqlx.DB) error {
 		ALTER TABLE cron_logs ADD COLUMN verify_finished_at TEXT;
 		ALTER TABLE cron_logs ADD COLUMN verify_error TEXT;
 	`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Only active cursors belong to instances. A segment may outlive the
+// instance when a retained base still needs it.
+func migration024PITR(db *sqlx.DB) error {
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`
+        CREATE TABLE pitr_streams (
+            name TEXT PRIMARY KEY,
+            stream TEXT UNIQUE NOT NULL,
+            system_id TEXT NOT NULL,
+            timeline INTEGER NOT NULL,
+            next INTEGER NOT NULL DEFAULT 0,
+            started TEXT,
+            through TEXT,
+            failure TEXT NOT NULL DEFAULT '',
+            upload_failure TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE pitr_segments (
+            stream TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            filename TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            through TEXT,
+            remote TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(stream,number)
+        );
+        CREATE INDEX pending_wal ON pitr_segments(stream,number) WHERE remote='';
+        CREATE TRIGGER retire_wal_on_delete AFTER DELETE ON rdbms_instances
+        BEGIN DELETE FROM pitr_streams WHERE name=OLD.name; END;
+    `); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Destination identity survives retirement and credential rotation. Never
+// carry credentials into this table or use it to select credentials.
+func migration025PITRDestinations(db *sqlx.DB) error {
+	_, err := db.Exec(`CREATE TABLE pitr_destinations (
+		stream TEXT PRIMARY KEY,
+		bucket TEXT NOT NULL,
+		prefix TEXT NOT NULL,
+		endpoint TEXT NOT NULL
+	)`)
+	return err
+}
+
+// Keep the existing one-minute recovery window on upgrade. New streams
+// default to five minutes. Sizes for legacy files are filled from disk.
+func migration026PITRArchivePolicy(db *sqlx.DB) error {
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`
+        ALTER TABLE pitr_streams ADD COLUMN archive_interval_seconds INTEGER NOT NULL DEFAULT 300 CHECK(archive_interval_seconds BETWEEN 60 AND 3600);
+        UPDATE pitr_streams SET archive_interval_seconds=60;
+        ALTER TABLE pitr_segments ADD COLUMN size INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE pitr_segments ADD COLUMN local INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE pitr_segments ADD COLUMN remote_expired INTEGER NOT NULL DEFAULT 0;
+        DROP INDEX pending_wal;
+        CREATE INDEX pending_wal ON pitr_segments(stream,number) WHERE remote='' AND remote_expired=0;
+        CREATE INDEX expired_wal_uploads ON pitr_segments(stream,number) WHERE remote_expired=1;
+        CREATE INDEX unmeasured_wal ON pitr_segments(stream,number) WHERE local=1 AND size=0;
+        CREATE TABLE pitr_activity (
+            minute INTEGER NOT NULL, stream TEXT NOT NULL,
+            archived INTEGER NOT NULL, archive_bytes INTEGER NOT NULL,
+            uploads INTEGER NOT NULL, uploaded_bytes INTEGER NOT NULL,
+            PRIMARY KEY(minute,stream)
+        );
+    `); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Keep the original key when retrying a failed retention check. These
+// partial indexes also bound the work of the frequent health checks.
+func migration027PITRRepairs(db *sqlx.DB) error {
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`
+        ALTER TABLE pitr_segments ADD COLUMN repair_uri TEXT NOT NULL DEFAULT '';
+        CREATE INDEX wal_remote_heartbeats ON pitr_segments(stream,number) WHERE remote<>'' AND through IS NOT NULL;
+        CREATE INDEX wal_remote_only ON pitr_segments(stream,number) WHERE local=0;
+        CREATE INDEX wal_repairs ON pitr_segments(stream) WHERE repair_uri<>'';
+    `); err != nil {
 		return err
 	}
 	return tx.Commit()

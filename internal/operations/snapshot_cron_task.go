@@ -2,6 +2,7 @@ package operations
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -129,7 +130,7 @@ func (op *SnapshotCronTaskOp) run(ctx context.Context, verify func(context.Conte
 		op.phase("backup_cleanup", "ok", nil)
 	}
 
-	if err := op.runRemoteCleanup(ctx); err != nil {
+	if err := errors.Join(op.runRemoteCleanup(ctx), pruneWAL(ctx, op.deps)); err != nil {
 		op.phase("backup_remote_cleanup", "fail", err)
 	} else {
 		op.phase("backup_remote_cleanup", "ok", nil)
@@ -518,11 +519,12 @@ func (op *SnapshotCronTaskOp) verifyRetained(ctx context.Context) error {
 			problems++
 		}
 	}
+	walErr := verifyRetainedWAL(ctx, op.deps)
 	if problems == 1 {
-		return fmt.Errorf("verification failed for %s", first)
+		return errors.Join(walErr, fmt.Errorf("verification failed for %s", first))
 	}
 	if problems > 1 {
-		return fmt.Errorf("verification failed for %d stored copies, including %s. Run 'oddk snapshot verify --all' for details", problems, first)
+		return errors.Join(walErr, fmt.Errorf("verification failed for %d stored copies, including %s. Run 'oddk snapshot verify --all' for details", problems, first))
 	}
-	return nil
+	return walErr
 }

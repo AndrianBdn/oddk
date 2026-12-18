@@ -18,6 +18,7 @@ import (
 )
 
 type Server struct {
+	walDone         chan struct{}
 	store           *store.Store
 	docker          *docker.Client
 	port            int
@@ -171,6 +172,8 @@ func (s *Server) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 
+	s.walDone = make(chan struct{})
+	go func() { defer close(s.walDone); operations.RunWALArchiver(ctx, s.opDeps) }()
 	go s.startCronScheduler(ctx)
 
 	go s.healthScheduler.Start(ctx)
@@ -253,6 +256,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// 4. Only now stop the background processes.
 	if s.cancel != nil {
 		s.cancel()
+		if s.walDone != nil {
+			select {
+			case <-s.walDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
 
 	return httpErr

@@ -195,8 +195,32 @@ func (src SnapshotArchiveSource) resolve() (*operations.RestoreArchiveSource, st
 
 // SnapshotRestoreInstanceRequest is the body of POST /api/snapshot/restore-instance.
 type SnapshotRestoreInstanceRequest struct {
-	Instance string `json:"instance"`
+	To       json.RawMessage `json:"to,omitempty"`
+	Instance string          `json:"instance"`
 	SnapshotArchiveSource
+}
+
+// An explicitly blank or null selector is never permission to pick a
+// different archive. Check presence before decoding into the shared source.
+func (req *SnapshotRestoreInstanceRequest) UnmarshalJSON(data []byte) error {
+	type wire SnapshotRestoreInstanceRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode((*wire)(req)); err != nil {
+		return err
+	}
+	var provided struct {
+		ID   json.RawMessage `json:"snapshotId"`
+		File json.RawMessage `json:"filePath"`
+		URI  json.RawMessage `json:"s3Uri"`
+	}
+	if err := json.Unmarshal(data, &provided); err != nil {
+		return err
+	}
+	if (provided.ID != nil && req.SnapshotID <= 0) || (provided.File != nil && req.FilePath == "") || (provided.URI != nil && req.S3URI == "") {
+		return fmt.Errorf("invalid explicit snapshot source")
+	}
+	return nil
 }
 
 // handleSnapshotRestoreInstance handles POST /api/snapshot/restore-instance
@@ -215,12 +239,27 @@ func (s *Server) handleSnapshotRestoreInstance(w http.ResponseWriter, r *http.Re
 		s.writeError(w, http.StatusBadRequest, "instance is required")
 		return
 	}
+	var target time.Time
+	if req.To != nil || r.URL.Path == "/api/snapshot/restore-instance-to" {
+		var value string
+		if err := json.Unmarshal(req.To, &value); err != nil {
+			s.writeError(w, http.StatusBadRequest, "to must be an RFC3339 timestamp")
+			return
+		}
+		parsed, err := operations.ParseRecoveryTarget(value)
+		if err != nil {
+			s.writeOpError(w, err)
+			return
+		}
+		target = parsed
+	}
 	src, invalid := req.resolve()
-	if invalid != "" {
+	if !target.IsZero() && req.SnapshotArchiveSource == (SnapshotArchiveSource{}) {
+		src = &operations.RestoreArchiveSource{}
+	} else if invalid != "" {
 		s.writeError(w, http.StatusBadRequest, invalid)
 		return
 	}
-
 	// Extracting an archive and replaying every database in an instance runs far
 	// past the 30s WriteTimeout — and an S3 fetch may come first.
 	s.clearWriteDeadline(w, fmt.Sprintf("snapshot restore-instance %s", req.Instance))
@@ -234,6 +273,8 @@ func (s *Server) handleSnapshotRestoreInstance(w http.ResponseWriter, r *http.Re
 	op := &snapshotRestoreInstanceOp{
 		src: src,
 		params: &operations.RestoreInstanceParams{
+			Target:        target,
+			Remote:        src.Remote,
 			InstanceName:  req.Instance,
 			MasterKeyPath: req.MasterKeyPath,
 			BackupDir:     s.backupDir,
@@ -272,6 +313,13 @@ func (op *snapshotRestoreInstanceOp) Type() operations.OpType {
 }
 
 func (op *snapshotRestoreInstanceOp) Execute(ctx context.Context) error {
+	if !op.params.Target.IsZero() && op.src.SnapshotID == 0 && op.src.ArchivePath == "" && op.src.Remote == nil {
+		id, err := operations.SelectPITRBase(op.deps, op.params.InstanceName, op.params.Target)
+		if err != nil {
+			return err
+		}
+		op.src.SnapshotID = id
+	}
 	archivePath, foreign, origin, err := operations.ResolveRestoreInstanceArchive(
 		ctx, op.deps, op.src, op.params.BackupDir, op.params.Progress,
 	)
@@ -286,6 +334,7 @@ func (op *snapshotRestoreInstanceOp) Execute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	result.SnapshotID = op.src.SnapshotID
 	result.ArchiveOrigin = origin
 	*op.result = result
 	return nil

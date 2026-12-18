@@ -2,6 +2,7 @@ package operations
 
 import (
 	"log"
+	"sync"
 
 	"github.com/andrianbdn/oddk/internal/compression"
 	"github.com/andrianbdn/oddk/internal/docker"
@@ -17,9 +18,13 @@ const DefaultPostgresVersion = "18"
 
 // Dependencies holds all the dependencies needed by operations
 type Dependencies struct {
-	Store     *store.Store
-	Docker    *docker.Client
-	MasterKey []byte
+	// S3 outages must not stop local capture. Each worker serializes
+	// with the corresponding part of a manual flush.
+	walMu       sync.Mutex
+	walUploadMu sync.Mutex
+	Store       *store.Store
+	Docker      *docker.Client
+	MasterKey   []byte
 	// Archives writes and reads this host's archives, encrypted to the key
 	// derived from MasterKey (ArchiveCompressor). Built once, with MasterKey.
 	Archives  *compression.Compressor
@@ -102,6 +107,7 @@ type UpgradeRDBMSParams struct {
 
 // UpgradeRDBMSResult contains the result of a major-version upgrade
 type UpgradeRDBMSResult struct {
+	PITRDisabled      bool                     `json:"pitrDisabled,omitempty"`
 	Instance          *instances.RDBMSInstance `json:"instance"`
 	FromVersion       string                   `json:"fromVersion"`
 	ToVersion         string                   `json:"toVersion"`

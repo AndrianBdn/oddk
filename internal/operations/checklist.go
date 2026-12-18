@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/andrianbdn/oddk/internal/store/pitr"
 	snapshotstore "github.com/andrianbdn/oddk/internal/store/snapshot"
 	"github.com/andrianbdn/oddk/internal/util"
 )
@@ -35,13 +36,14 @@ type ChecklistResult struct {
 // per-instance backups while no snapshot has ever been taken is describing a
 // deployment that cannot be rebuilt.
 type ChecklistSnapshots struct {
-	Scheduled     bool              `json:"scheduled"`
-	UTCHour       int               `json:"utcHour,omitempty"`
-	IntervalHours int               `json:"intervalHours,omitempty"`
-	Format        string            `json:"format,omitempty"`
-	LastSnapshot  *ChecklistArchive `json:"lastSnapshot,omitempty"`
-	Total         int               `json:"total"`
-	Copies        ChecklistSnapCopy `json:"copies"`
+	RetiredWALUploads []pitr.RetiredUpload `json:"retiredWalUploads,omitempty"`
+	Scheduled         bool                 `json:"scheduled"`
+	UTCHour           int                  `json:"utcHour,omitempty"`
+	IntervalHours     int                  `json:"intervalHours,omitempty"`
+	Format            string               `json:"format,omitempty"`
+	LastSnapshot      *ChecklistArchive    `json:"lastSnapshot,omitempty"`
+	Total             int                  `json:"total"`
+	Copies            ChecklistSnapCopy    `json:"copies"`
 
 	// Stale is set when a schedule exists but the newest snapshot is older than
 	// two intervals. Without it a schedule that has been failing for weeks reads
@@ -91,6 +93,7 @@ type ChecklistHealth struct {
 // schedule that still exists marks an un-migrated deployment, and an audit
 // that silently hid it would bury the one signal that migration isn't done.
 type ChecklistInstance struct {
+	PITR             *pitr.Status         `json:"pitr,omitempty"`
 	Name             string               `json:"name"`
 	Version          string               `json:"version"`
 	Status           string               `json:"status"`
@@ -263,6 +266,10 @@ func (op *ChecklistOp) Execute(ctx context.Context) error {
 			SnapshotCoverage: snapshotCoverage(newestSnapshot, result.Snapshots.LastSnapshot,
 				inst.Name, inst.CreatedAt.Time),
 		}
+		row.PITR, err = op.deps.Store.PITR.Status(inst.Name)
+		if err != nil {
+			return fmt.Errorf("check PITR for %s: %w", inst.Name, err)
+		}
 		if hostErr == nil {
 			row.ExceedsHost = exceedsHost(inst.CPUCores, inst.RAMMB, hostCores, hostRAMMB)
 		}
@@ -295,6 +302,11 @@ func exceedsHost(cpuCores, ramMB, hostCores, hostRAMMB int) string {
 // newest completed snapshot record (nil when none has ever completed), which
 // the per-instance rows use to decide snapshot coverage.
 func (op *ChecklistOp) collectSnapshots(out *ChecklistSnapshots) (*snapshotstore.Record, error) {
+	pending, err := op.deps.Store.PITR.RetiredUploads()
+	if err != nil {
+		return nil, fmt.Errorf("list pending uploads of retired WAL streams: %w", err)
+	}
+	out.RetiredWALUploads = pending
 	plan, err := op.deps.Store.Snapshot.GetPlan()
 	if err != nil {
 		return nil, err

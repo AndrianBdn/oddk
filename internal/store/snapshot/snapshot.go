@@ -219,11 +219,23 @@ func (s *SnapshotStore) FindByRemoteLocation(location string) (*Record, error) {
 
 // SetRemoteLocation records an offsite copy.
 func (s *SnapshotStore) SetRemoteLocation(id int, remote string) error {
-	_, err := s.db.Exec(`UPDATE snapshot_history SET remote_location = ? WHERE id = ?`, remote, id)
+	tx, err := s.db.Beginx()
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE snapshot_history SET remote_location = ? WHERE id = ?`, remote, id); err != nil {
 		return fmt.Errorf("set snapshot remote location: %w", err)
 	}
-	return nil
+	// Manually uploading an older local base extends the S3 window again.
+	if _, err := tx.Exec(`UPDATE pitr_segments SET remote_expired=0
+            WHERE remote_expired=1 AND EXISTS (
+                SELECT 1 FROM snapshot_history h,json_each(h.instances_json) i WHERE h.id=?
+                AND json_extract(i.value,'$.pitr.stream')=pitr_segments.stream
+                AND json_extract(i.value,'$.pitr.first')<=pitr_segments.number)`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ClearLocalLocation drops the local copy's path, for use after the file has

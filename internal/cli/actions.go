@@ -1133,6 +1133,7 @@ func (c *Client) majorUpgradeAction(ctx context.Context, cmd *cli.Command) error
 		ToVersion         string `json:"toVersion"`
 		BackupID          int    `json:"backupId"`
 		DatabasesRestored int    `json:"databasesRestored"`
+		PITRDisabled      bool   `json:"pitrDisabled"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return fmt.Errorf("parse response: %w", err)
@@ -1144,6 +1145,9 @@ func (c *Client) majorUpgradeAction(ctx context.Context, cmd *cli.Command) error
 	_, _ = fmt.Fprintf(c.out, "Status: %s\n", result.Instance.Status)
 	_, _ = fmt.Fprintf(c.out, "Databases restored: %d\n", result.DatabasesRestored)
 	_, _ = fmt.Fprintf(c.out, "Pre-upgrade backup ID: %d\n", result.BackupID)
+	if result.PITRDisabled {
+		_, _ = fmt.Fprintf(c.out, "PITR stopped. Run oddk pitr enable %s and take a new physical snapshot.\n", instanceName)
+	}
 
 	return nil
 }

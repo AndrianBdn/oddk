@@ -47,12 +47,17 @@ func (s *Server) setupRoutes() *http.ServeMux {
 	mux.HandleFunc("DELETE /api/backups", s.withAuth(s.handleDropAllBackups))
 	mux.HandleFunc("POST /api/rdbms/{name}/restore", s.withAuth(s.handleRDBMSRestore))
 
+	mux.HandleFunc("GET /api/rdbms/{name}/pitr", s.withAuth(s.handlePITRStatus))
+	mux.HandleFunc("POST /api/rdbms/{name}/pitr/{action}", s.withAuth(s.handlePITR))
+
 	// Whole-deployment snapshot (design: internal-docs/snapshots.done.md, internal
 	// repo only). `apply` is deliberately NOT an endpoint: it runs daemon-less
 	// so disaster recovery works when the daemon cannot start.
 	mux.HandleFunc("POST /api/snapshot", s.withAuth(s.handleSnapshotMake))
 	// Restoring ONE instance out of a snapshot IS an endpoint, unlike apply: the
 	// deployment stays up, so it needs the executor and the health-check pause.
+	// A new CLI must never silently do a base-only restore on an older daemon.
+	mux.HandleFunc("POST /api/snapshot/restore-instance-to", s.withAuth(s.handleSnapshotRestoreInstance))
 	mux.HandleFunc("POST /api/snapshot/restore-instance", s.withAuth(s.handleSnapshotRestoreInstance))
 	mux.HandleFunc("POST /api/snapshot/restore-database", s.withAuth(s.handleSnapshotRestoreDatabase))
 	mux.HandleFunc("GET /api/snapshots", s.withAuth(s.handleSnapshotList))

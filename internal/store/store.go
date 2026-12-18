@@ -20,6 +20,7 @@ import (
 	"github.com/andrianbdn/oddk/internal/store/notifications"
 	"github.com/andrianbdn/oddk/internal/store/offsite"
 	"github.com/andrianbdn/oddk/internal/store/parameters"
+	"github.com/andrianbdn/oddk/internal/store/pitr"
 	"github.com/andrianbdn/oddk/internal/store/snapshot"
 )
 
@@ -31,6 +32,7 @@ type AuthToken struct {
 }
 
 type Store struct {
+	PITR          pitr.Store
 	Sqlx          *sqlx.DB
 	Auth          *auth.AuthStore
 	Instances     *instances.InstanceStore
@@ -77,6 +79,7 @@ func NewStore(dbPath, dataDir string, masterKey []byte) (*Store, error) {
 	}
 
 	store := Store{
+		PITR:          pitr.Store{DB: sqx},
 		Sqlx:          sqx,
 		Auth:          auth.NewAuthStore(sqx),
 		Instances:     instances.NewInstanceStore(sqx),

@@ -56,6 +56,7 @@ func (op *UpgradeRDBMSOp) Type() OpType {
 // upgradePlan carries everything the destructive stages need, fully resolved
 // and validated while the instance is still untouched.
 type upgradePlan struct {
+	pitrDisabled   bool
 	instance       *instances.RDBMSInstance
 	targetVersion  string
 	targetImage    string
@@ -261,6 +262,11 @@ func (op *UpgradeRDBMSOp) replaceCluster(ctx context.Context, plan *upgradePlan,
 		return operr.Conflictf("target image %s changed or disappeared during backup; retry the upgrade", plan.targetImage)
 	}
 
+	disabled, err := op.deps.Store.PITR.Disable(name)
+	if err != nil {
+		return fmt.Errorf("retire old WAL stream: %w", err)
+	}
+	plan.pitrDisabled = disabled
 	// Mark the instance as upgrading. From here, DB access uses direct
 	// connections (ConnectToRunningInstance rejects non-"running" status).
 	if err := op.deps.Store.Instances.UpdateStatus(name, instances.StatusUpgrading); err != nil {
@@ -375,6 +381,7 @@ func (op *UpgradeRDBMSOp) finalize(plan *upgradePlan, backupResult *BackupRDBMSR
 	}
 
 	op.result = &UpgradeRDBMSResult{
+		PITRDisabled:      plan.pitrDisabled,
 		Instance:          updated,
 		FromVersion:       plan.instance.Version,
 		ToVersion:         plan.targetVersion,

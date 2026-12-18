@@ -478,6 +478,10 @@ func (c *Compressor) ExtractTarZstd(ctx context.Context, archivePath, destDir st
 
 // ExtractOptions narrows or strengthens an extraction.
 type ExtractOptions struct {
+	// RequireEncrypted rejects plaintext for formats (WAL) with no
+	// legacy plaintext archives. Inspect the same handle we verify.
+	RequireEncrypted bool
+
 	// Keep, when non-nil, selects the members written (by their name in the
 	// archive). The WHOLE archive is still verified first — integrity is a
 	// property of the file, not of the members one happens to want — but a
@@ -504,6 +508,18 @@ func (c *Compressor) ExtractTarZstdWith(ctx context.Context, archivePath, destDi
 	}
 	defer func() { _ = archiveFile.Close() }()
 
+	if opts.RequireEncrypted {
+		encrypted, err := hasAgeMagic(archiveFile)
+		if err != nil {
+			return err
+		}
+		if !encrypted {
+			return fmt.Errorf("expected an encrypted archive")
+		}
+		if _, err := archiveFile.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
 	return c.verifiedPass(archiveFile, filepath.Base(archivePath), "extract", opts.WantSHA256, func(payload io.Reader) error {
 		// Created only now, after verification: a refused archive leaves no
 		// destination behind.

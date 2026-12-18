@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/urfave/cli/v3"
+
+	"github.com/andrianbdn/oddk/internal/store/pitr"
 )
 
 // checklistResponse mirrors operations.ChecklistResult (GET /api/checklist).
@@ -27,6 +29,7 @@ type checklistResponse struct {
 		ParameterGroup string `json:"parameterGroup"`
 		// Legacy: a per-instance backup schedule that still exists marks an
 		// un-migrated deployment. Backups are otherwise absent from the audit.
+		PITR             *pitr.Status `json:"pitr"`
 		LegacyBackupCron *struct {
 			UTCHour int `json:"utcHour"`
 		} `json:"legacyBackupCron"`
@@ -37,13 +40,14 @@ type checklistResponse struct {
 		ExceedsHost string `json:"exceedsHost"`
 	} `json:"instances"`
 	Snapshots struct {
-		Scheduled     bool              `json:"scheduled"`
-		UTCHour       int               `json:"utcHour"`
-		IntervalHours int               `json:"intervalHours"`
-		Format        string            `json:"format"`
-		LastSnapshot  *checklistArchive `json:"lastSnapshot"`
-		Total         int               `json:"total"`
-		Copies        struct {
+		RetiredWALUploads []pitr.RetiredUpload `json:"retiredWalUploads"`
+		Scheduled         bool                 `json:"scheduled"`
+		UTCHour           int                  `json:"utcHour"`
+		IntervalHours     int                  `json:"intervalHours"`
+		Format            string               `json:"format"`
+		LastSnapshot      *checklistArchive    `json:"lastSnapshot"`
+		Total             int                  `json:"total"`
+		Copies            struct {
 			LocalAndRemote int `json:"localAndRemote"`
 			RemoteOnly     int `json:"remoteOnly"`
 			LocalOnly      int `json:"localOnly"`
@@ -174,6 +178,13 @@ func (c *Client) checklistAction(ctx context.Context, cmd *cli.Command) error {
 				detail(glyphTodo, "snapshot coverage", "no completed snapshots")
 			}
 
+			if status := inst.PITR; status != nil {
+				glyph := glyphOK
+				if status.Problem != "" {
+					glyph = glyphBad
+				}
+				detail(glyph, "PITR", describePITR(status))
+			}
 			// Sized above this host: a host resized down under the instance.
 			if inst.ExceedsHost != "" {
 				detail(glyphTodo, "size", fmt.Sprintf(
@@ -254,6 +265,9 @@ func (c *Client) checklistAction(ctx context.Context, cmd *cli.Command) error {
 		_, _ = fmt.Fprintf(out, "    stored: %s\n", formatStoredCopies(
 			snap.Total, snap.Copies.LocalAndRemote, snap.Copies.RemoteOnly, snap.Copies.LocalOnly, snap.Copies.None,
 		))
+	}
+	for _, upload := range snap.RetiredWALUploads {
+		_, _ = fmt.Fprintf(out, "  %s retired PITR stream %s has %d WAL segments awaiting upload (check daemon logs)\n", glyphBad, upload.Stream, upload.Pending)
 	}
 	if len(snap.PausedBackupCrons) > 0 {
 		_, _ = fmt.Fprintf(out, "  %s paused backup schedules: %s (oddk backup setup-cron --instance <name> --resume)\n",

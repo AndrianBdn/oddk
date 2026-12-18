@@ -36,20 +36,28 @@ jobs:
           set -eu
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
-          mkdir -p dist
+          # Keep the checkout clean for both Go VCS stamps. bin/ is ignored,
+          # and dist/ is populated only after the last build.
+          mkdir -p bin
           for arch in amd64 arm64; do
+            binary="bin/oddk-linux-$arch"
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
-              go build -buildvcs=true -o "oddk-linux-$arch" ./cmd/oddk
-            tar -czf "dist/oddk-linux-$arch.tar.gz" "oddk-linux-$arch"
+              go build -buildvcs=true -o "$binary" ./cmd/oddk
+            if ! go version -m "$binary" | grep -q 'vcs.modified=false$'; then
+              echo "::error::$binary is missing a clean VCS stamp"; exit 1
+            fi
           done
           # Sanity: the amd64 binary (runnable on this amd64 runner) must report
           # the version we are tagging, catching tag/version.go mismatches.
-          built="$(./oddk-linux-amd64 --version 2>&1 || true)"
+          built="$(./bin/oddk-linux-amd64 --version 2>&1 || true)"
           case "$built" in
             *"$VERSION"*) echo "version ok: $built" ;;
             *) echo "::error::binary reports '$built' but tag is $TAG"; exit 1 ;;
           esac
-          rm -f oddk-linux-amd64 oddk-linux-arm64
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            tar -czf "dist/oddk-linux-$arch.tar.gz" -C bin "oddk-linux-$arch"
+          done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Extract release notes

@@ -238,6 +238,9 @@ func buildDegradedMessage(displayName, timestamp string, record *health.HealthRe
 	if record.FailDetails != "" {
 		message += fmt.Sprintf("Details: %s\n", record.FailDetails)
 	}
+	if strings.Contains(record.FailDetails, "wal_archiving_failed:") {
+		message += "Check WAL coverage with oddk pitr status <instance>.\n"
+	}
 	if strings.Contains(record.FailDetails, instanceErrorPrefix) {
 		message += instanceErrorHint
 	}

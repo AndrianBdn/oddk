@@ -445,7 +445,7 @@ func dumpDatabaseFromPhysicalEntry(ctx context.Context, deps *Dependencies, sd s
 	meta := sd.meta
 	name := docker.ScratchContainerName(meta.Name, time.Now().UnixNano())
 	containerID, err := deps.Docker.CreateScratchCluster(name, meta.Name, meta.Version, meta.Image,
-		meta.CPUCores, meta.RAMMB, sd.parameterGroup)
+		meta.CPUCores, meta.RAMMB, sd.parameterGroup, time.Time{})
 	if err != nil {
 		return "", err
 	}
@@ -559,7 +559,11 @@ func scratchClientEnv(major int) []string {
 // A copy that exits (a recovery failure, a bad parameter) fails immediately
 // with its own log rather than after the timeout.
 func waitForScratchReady(ctx context.Context, deps *Dependencies, containerID, image, password string, clientEnv []string) error {
-	deadline := time.Now().Add(scratchReadyTimeout)
+	return waitForScratchTimeout(ctx, deps, containerID, image, password, clientEnv, scratchReadyTimeout)
+}
+
+func waitForScratchTimeout(ctx context.Context, deps *Dependencies, containerID, image, password string, clientEnv []string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
@@ -590,7 +594,7 @@ func waitForScratchReady(ctx context.Context, deps *Dependencies, containerID, i
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return fmt.Errorf("the snapshot copy of the cluster did not accept connections within %s: %w", scratchReadyTimeout, lastErr)
+	return fmt.Errorf("the snapshot copy of the cluster did not accept connections within %s: %w", timeout, lastErr)
 }
 
 // scratchDatabaseMetadata reads DatabaseMeta for every database in the scratch

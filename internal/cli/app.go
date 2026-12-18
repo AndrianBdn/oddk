@@ -35,6 +35,7 @@ func BuildApp(client *Client) *cli.Command {
 			notifyCommands(client),
 			withBackupDeprecationNotices(backupCommands(client)),
 			snapshotCommands(client),
+			pitrCommands(client),
 			cronCommands(client),
 			parametersCommands(client),
 			customKVCommands(client),
@@ -759,7 +760,8 @@ func snapshotCommands(client *Client) *cli.Command {
 			{
 				Name:  "restore-instance",
 				Usage: "Restore ONE instance out of a snapshot into this live deployment",
-				Description: "The snapshot comes from exactly one of --file (a path on the DAEMON's\n" +
+				Description: "With --to, omit the source to select the latest catalogued PITR base\n" +
+					"covering the target. Otherwise choose exactly one of --file (a path on the DAEMON's\n" +
 					"filesystem), --id (this host's catalogue; downloaded from S3 first if the\n" +
 					"local copy is gone), or --s3-uri (any snapshot archive in S3, incl. another\n" +
 					"deployment's — needs that deployment's --master-key). With --s3-uri the\n" +
@@ -775,6 +777,7 @@ func snapshotCommands(client *Client) *cli.Command {
 						Usage:    "Instance to restore out of the snapshot",
 						Required: true,
 					},
+					&cli.StringFlag{Name: "to", Usage: "Replay archived WAL through this RFC3339 timestamp (requires a PITR base)"},
 				}, append(snapshotArchiveSourceFlags(),
 					&cli.BoolFlag{
 						Name:  "yes",

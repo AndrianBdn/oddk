@@ -297,6 +297,8 @@ NEW_PGPASSWORD=secret oddk instance set-postgres-password app
 
 ### Snapshots — the recommended way to protect a deployment
 
+To recover changes between snapshots, enable [point-in-time recovery](#point-in-time-recovery-pitr).
+
 A **snapshot** captures *everything*: every instance's databases and roles, plus
 ODDK's own configuration, in one archive. It is what a host migration or a real
 disaster recovery restores from. A per-instance backup cannot do that — it holds
@@ -505,6 +507,121 @@ capture) is flagged rather than counted as protected, and an instance created
 after the newest snapshot reads "not yet captured" until the next run. Per-instance
 backups are legacy and no longer appear in the audit, except as a warning when an
 instance still has an un-migrated backup schedule.
+
+#### Point-in-time recovery (PITR)
+
+PITR lets you recover one **whole instance** to a time between snapshots.
+Enable it on a running PostgreSQL 14+ primary with 16 MiB WAL segments
+and `wal_level=replica` or `logical`. For production, use a
+[major version supported by PostgreSQL](https://www.postgresql.org/support/versioning/).
+Keep a regular physical snapshot schedule so you have recent starting
+points and scheduled cleanup.
+
+```bash
+oddk pitr enable app
+oddk snapshot make                  # first live physical base
+oddk pitr flush app                 # force a WAL switch and archive now
+oddk pitr status app                # recovery window, lag, storage and uploads
+```
+
+The daemon checks for completed write-ahead log (WAL) segments every five
+seconds, independently of the snapshot schedule. On a quiet primary it
+commits a heartbeat and forces a segment switch about **every five minutes**
+by default. The first heartbeat follows the first base. Busy instances
+can fill and ship many segments between heartbeats. **Writes after the last
+archived heartbeat may be lost.** Check the actual timestamps before recovery
+and use `oddk pitr flush app` before planned downtime.
+
+Set the interval when enabling PITR or change it on a running stream without
+taking another base. Use whole seconds between one minute and one hour.
+Shorter intervals reduce the time between recovery points and increase the
+work and S3 requests on quiet instances.
+
+```bash
+oddk pitr enable app --archive-interval 5m
+oddk pitr status app --json
+```
+
+Status shows the earliest covered base in the active stream, the latest
+archived and uploaded heartbeats, retained bytes, and pending uploads.
+The last 24 hours show raw WAL processed, compressed and encrypted archive
+size, their ratio, and bytes and count of successful S3 uploads. These
+figures exclude snapshot traffic, request overhead and failed attempts.
+The checklist and health alerts flag missing bases, shipping errors and
+lag exceeding the interval by two minutes. The first heartbeat has its
+own three-minute warning threshold.
+
+For recovery, ODDK selects the newest running physical base in this host's
+catalogue with continuous WAL through the target. It retrieves missing local
+copies from S3 when available. Specify `--id`, `--file` or `--s3-uri` to
+choose the base yourself. If the base predates the live instance or belongs
+to a different stream than the one currently active, you must choose it
+explicitly. Use `oddk snapshot list` to inspect bases.
+The target is an RFC3339 timestamp with an explicit zone and up to six
+fractional digits. PostgreSQL includes transactions committed at the target.
+
+```bash
+# Example for an accidental deletion just after 14:35 UTC
+oddk snapshot restore-instance --instance app --to 2026-12-16T14:35:00Z
+```
+
+**This replaces the instance.** Stop application writes first. ODDK verifies
+the required WAL and replays it in a temporary cluster without network access.
+An incomplete chain, failed promotion or postgres password change that makes
+the snapshot credential unusable aborts before replacement. Budget disk
+for the extracted snapshot, a second cluster, its uncompressed WAL and a
+staged copy of the recovered data. After preflight, normal restore risks
+apply. ODDK uses the base's configuration and postgres credential. A restore,
+whole-host apply or major upgrade ends the old stream. Run `oddk pitr enable
+app` and take a fresh physical snapshot to protect the new cluster.
+
+**Offsite recovery.** When S3 is configured, ODDK uploads encrypted WAL
+under `wal/<stream>/` beside `*snapshots*/` in the configured prefix.
+Upload a manual base with `oddk snapshot upload <id>` and check the S3
+heartbeat separately. On another daemon use `snapshot restore-instance`
+with `--s3-uri`, `--master-key` and `--to`. The daemon fetches WAL with the
+same credentials. For a file-based move, copy the `wal/` tree into the
+destination daemon's backup directory and use `--file` for the base.
+Keep the source master key safe off-host. A snapshot by itself restores
+only to the base.
+
+**Capacity and gaps.** Every switch closes a 16 MiB segment before compression.
+ODDK reads completed files through the postgres connection without a
+replication slot. Size `wal_keep_size` for peak WAL production during daemon
+outages and shipping delays. If PostgreSQL recycles an unread segment,
+archiving stops at the gap. To start a new stream, run `oddk pitr disable
+app`, then enable it again and take a new live physical snapshot. Follow
+the same procedure when changing S3 destinations. Earlier archives remain
+usable up to their last continuous heartbeat. While WAL capture is failing,
+a new snapshot still keeps the physical backup and reports that PITR is
+unavailable for that entry.
+
+**Retention.** Each tier keeps WAL back to its oldest retained base in each
+stream. For example, to schedule daily physical snapshots at 03:00 UTC with
+three days locally and fourteen days on S3, use
+
+```bash
+oddk snapshot setup-cron --utc-hour 3 --cleanup-local-days 3 --cleanup-remote-days 14
+```
+
+Pinned snapshots can extend those windows. Before removing local WAL still
+needed on S3, cleanup checks the remote object exists and matches the
+recorded size. A missing or wrong-sized object queues a repair from the
+local file. While that repair is pending, the S3 heartbeat stops before the
+gap. If both copies are damaged, restore the original local WAL file from
+another copy. Scheduled cleanup verifies it before retrying upload. New
+WAL can still ship while you repair the older gap. Keep the original bucket and endpoint accessible to recover older WAL
+that exists only on S3. Scheduled verification checks retained local WAL against
+its original SHA-256 digest. Disabling PITR
+stops collection. The daemon continues retrying pending S3 uploads for
+retained streams. Check `oddk checklist` for outstanding uploads before
+changing the S3 endpoint, bucket or prefix. A pending upload bound to an
+old destination needs that destination configured again. If the old bucket
+or endpoint is no longer configured when WAL expires, cleanup logs a warning
+and leaves those remote objects for you to remove.
+Manual removal of a base does not immediately prune WAL.
+Without scheduled cleanup, plan for continuing disk and bucket growth.
+Pausing the snapshot schedule leaves WAL collection running.
 
 #### Moving an existing deployment onto snapshots
 

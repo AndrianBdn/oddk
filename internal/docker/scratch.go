@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -103,7 +104,7 @@ func buildScratchContainer(instanceName, volumeName, version, imageName string, 
 // that a physical snapshot entry can be streamed into and then read from, on
 // its own labelled volume (named like the container). The caller owns removal
 // (RemoveScratchCluster); the startup sweep is the backstop for both.
-func (c *Client) CreateScratchCluster(containerName, instanceName, version, image string, cpuCores, ramMB int, parameterGroupParams []parameters.Parameter) (string, error) {
+func (c *Client) CreateScratchCluster(containerName, instanceName, version, image string, cpuCores, ramMB int, parameterGroupParams []parameters.Parameter, target time.Time) (string, error) {
 	if _, exists := c.CheckImageExists(image); !exists {
 		return "", fmt.Errorf("image %s not found locally", image)
 	}
@@ -120,6 +121,19 @@ func (c *Client) CreateScratchCluster(containerName, instanceName, version, imag
 	}
 
 	spec := buildScratchContainer(instanceName, containerName, version, image, cpuCores, ramMB, resolvedParams)
+	if !target.IsZero() {
+		// WAL is staged in pg_wal. Never contact a primary or run a
+		// restore_command inherited from the source. No read-only
+		// connections during replay: readiness must mean promoted.
+		for _, arg := range []string{
+			"hot_standby=off", "restore_command=false", "archive_cleanup_command=", "recovery_end_command=",
+			"recovery_target_time=" + target.UTC().Format("2006-01-02 15:04:05.000000-07:00"),
+			"recovery_target_inclusive=on", "recovery_target_action=promote", "recovery_target_timeline=current",
+			"hba_file=/tmp/oddk-pitr-hba.conf",
+		} {
+			spec.config.Cmd = append(spec.config.Cmd, "-c", arg)
+		}
+	}
 	resp, err := c.cli.ContainerCreate(c.ctx, client.ContainerCreateOptions{
 		Config:     spec.config,
 		HostConfig: spec.hostConfig,

@@ -17,6 +17,7 @@ import (
 	"github.com/andrianbdn/oddk/internal/operr"
 	"github.com/andrianbdn/oddk/internal/rfc3339time"
 	"github.com/andrianbdn/oddk/internal/store/instances"
+	"github.com/andrianbdn/oddk/internal/store/pitr"
 	snapshotstore "github.com/andrianbdn/oddk/internal/store/snapshot"
 	"github.com/andrianbdn/oddk/internal/version"
 )
@@ -122,9 +123,10 @@ type SnapshotManifest struct {
 
 // SnapshotInstanceEntry records what the snapshot holds for one instance.
 type SnapshotInstanceEntry struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Image   string `json:"image"`
+	PITR    *pitr.Base `json:"pitr,omitempty"`
+	Name    string     `json:"name"`
+	Version string     `json:"version"`
+	Image   string     `json:"image"`
 
 	// HasData is false for a configuration-only entry: the instance's
 	// configuration was captured but its databases were not.
@@ -175,11 +177,13 @@ type MakeSnapshotParams struct {
 // SnapshotCaptureFailure is one instance whose data capture was ATTEMPTED and
 // FAILED, as opposed to one that had nothing to capture (no container, stopped
 // under --logical, paused). Both end up configuration-only in the archive; only
-// this one means something is broken and needs fixing.
+// this one means something is broken and needs fixing. A PITR registration
+// failure is different: the ordinary physical backup remains usable.
 type SnapshotCaptureFailure struct {
-	Instance string `json:"instance"`
-	Stage    string `json:"stage"` // "base backup", "cold copy", "dump", "decrypt password"
-	Error    string `json:"error"`
+	Instance     string `json:"instance"`
+	Stage        string `json:"stage"` // "base backup", "cold copy", "dump", "decrypt password"
+	Error        string `json:"error"`
+	DataCaptured bool   `json:"dataCaptured,omitempty"`
 }
 
 // MakeSnapshotResult describes the produced archive.
@@ -209,9 +213,14 @@ func (r *MakeSnapshotResult) CaptureFailureError() error {
 	if len(r.CaptureFailures) == 0 {
 		return nil
 	}
+	hasData := false
 	parts := make([]string, 0, len(r.CaptureFailures))
 	for _, f := range r.CaptureFailures {
+		hasData = hasData || f.DataCaptured
 		parts = append(parts, fmt.Sprintf("%s (%s: %s)", f.Instance, f.Stage, f.Error))
+	}
+	if hasData {
+		return fmt.Errorf("archive written with capture errors (PITR base failures retain the physical data): %s", strings.Join(parts, "; "))
 	}
 	return fmt.Errorf("the archive was written but %d of %d instance(s) could not be captured and hold NO database contents in it: %s",
 		len(r.CaptureFailures), len(r.Instances), strings.Join(parts, "; "))
@@ -342,7 +351,7 @@ func MakeSnapshot(ctx context.Context, deps *Dependencies, params *MakeSnapshotP
 	// snapshot?" — a configuration-only entry must not read as coverage.
 	recorded := make([]snapshotstore.RecordInstance, 0, len(entries))
 	for _, e := range entries {
-		recorded = append(recorded, snapshotstore.RecordInstance{Name: e.Name, HasData: e.HasData})
+		recorded = append(recorded, snapshotstore.RecordInstance{Name: e.Name, HasData: e.HasData, PITR: e.PITR})
 	}
 	record := &snapshotstore.Record{
 		Filename:          filepath.Base(archivePath),
@@ -623,6 +632,11 @@ func stageAllInstances(ctx context.Context, deps *Dependencies, stagingDir, form
 			}
 			entry.HasData = true
 			entry.CaptureMode = captureModeBasebackup
+			entry.PITR, err = registerWALBase(ctx, deps, instance.Name, instanceDir)
+			if err != nil {
+				failures = append(failures, SnapshotCaptureFailure{Instance: instance.Name, Stage: "PITR base", Error: err.Error(), DataCaptured: true})
+				log.Printf("WARNING: snapshot of %s cannot start PITR: %v", instance.Name, err)
+			}
 			entries = append(entries, entry)
 
 		case captureCold:

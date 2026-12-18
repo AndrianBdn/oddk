@@ -23,6 +23,9 @@ import (
 )
 
 type snapshotInstanceEntry struct {
+	PITR *struct {
+		From string `json:"from"`
+	} `json:"pitr"`
 	Name        string `json:"name"`
 	Version     string `json:"version"`
 	Image       string `json:"image"`
@@ -32,9 +35,10 @@ type snapshotInstanceEntry struct {
 }
 
 type snapshotCaptureFailure struct {
-	Instance string `json:"instance"`
-	Stage    string `json:"stage"`
-	Error    string `json:"error"`
+	Instance     string `json:"instance"`
+	Stage        string `json:"stage"`
+	Error        string `json:"error"`
+	DataCaptured bool   `json:"dataCaptured,omitempty"`
 }
 
 type snapshotMakeResult struct {
@@ -84,6 +88,10 @@ func (c *Client) snapshotMakeAction(ctx context.Context, cmd *cli.Command) error
 		w := tabwriter.NewWriter(c.out, 0, 0, 2, ' ', 0)
 		for _, inst := range result.Instances {
 			if inst.HasData {
+				if inst.PITR != nil {
+					_, _ = fmt.Fprintf(w, "  %s %s\tPostgreSQL %s (PITR base from %s)\n", glyphOK, inst.Name, inst.Version, inst.PITR.From)
+					continue
+				}
 				// A cold capture is a real capture, but the operator should see
 				// that the instance was stopped — its restore comes back stopped.
 				if inst.CaptureMode == "cold" {
@@ -124,16 +132,24 @@ func (c *Client) snapshotMakeAction(ctx context.Context, cmd *cli.Command) error
 
 	// Two different reasons an instance can hold no data, and they need different
 	// reactions: one is a deployment that was not running, the other is broken.
-	if skipped := result.ConfigOnly - len(result.CaptureFailures); skipped > 0 {
+	var missing []snapshotCaptureFailure
+	for _, f := range result.CaptureFailures {
+		if f.DataCaptured {
+			_, _ = fmt.Fprintf(c.out, "\n%s %s — physical backup captured, PITR unavailable (%s)\n", glyphBad, f.Instance, f.Error)
+		} else {
+			missing = append(missing, f)
+		}
+	}
+	if skipped := result.ConfigOnly - len(missing); skipped > 0 {
 		_, _ = fmt.Fprintf(c.out,
 			"\n⚠️  %d instance(s) were not running and hold NO database contents in this snapshot.\n",
 			skipped)
 	}
-	if len(result.CaptureFailures) > 0 {
+	if len(missing) > 0 {
 		_, _ = fmt.Fprintf(c.out,
 			"\n❌ %d instance(s) FAILED to be captured and hold NO database contents in this snapshot:\n",
-			len(result.CaptureFailures))
-		for _, f := range result.CaptureFailures {
+			len(missing))
+		for _, f := range missing {
 			_, _ = fmt.Fprintf(c.out, "   %s — %s: %s\n", f.Instance, f.Stage, f.Error)
 		}
 		_, _ = fmt.Fprintf(c.out,
@@ -163,7 +179,7 @@ func snapshotCaptureError(failures []snapshotCaptureFailure) error {
 	for _, f := range failures {
 		names = append(names, f.Instance)
 	}
-	return fmt.Errorf("snapshot is incomplete: %d instance(s) could not be captured (%s)",
+	return fmt.Errorf("snapshot is incomplete: %d instance(s) had capture errors (%s)",
 		len(failures), strings.Join(names, ", "))
 }
 
@@ -181,17 +197,18 @@ type snapshotPlan struct {
 func (p *snapshotPlan) isPaused() bool { return p.PausedAt != "" }
 
 type snapshotRecord struct {
-	ID                int    `json:"id"`
-	Filename          string `json:"filename"`
-	CreatedAt         string `json:"createdAt"`
-	Size              int64  `json:"size"`
-	Status            string `json:"status"`
-	Format            string `json:"format"`
-	InstancesWithData int    `json:"instancesWithData"`
-	ConfigOnly        int    `json:"configOnly"`
-	LocalLocation     string `json:"localLocation,omitempty"`
-	RemoteLocation    string `json:"remoteLocation,omitempty"`
-	Comment           string `json:"comment,omitempty"`
+	Instances         []snapshotInstanceEntry `json:"instances"`
+	ID                int                     `json:"id"`
+	Filename          string                  `json:"filename"`
+	CreatedAt         string                  `json:"createdAt"`
+	Size              int64                   `json:"size"`
+	Status            string                  `json:"status"`
+	Format            string                  `json:"format"`
+	InstancesWithData int                     `json:"instancesWithData"`
+	ConfigOnly        int                     `json:"configOnly"`
+	LocalLocation     string                  `json:"localLocation,omitempty"`
+	RemoteLocation    string                  `json:"remoteLocation,omitempty"`
+	Comment           string                  `json:"comment,omitempty"`
 }
 
 // describeSnapshotFormat renders a format value for humans, tolerating the
@@ -383,6 +400,11 @@ func (c *Client) snapshotListAction(ctx context.Context, cmd *cli.Command) error
 			r.ID, r.CreatedAt, humanSize(r.Size), format,
 			r.InstancesWithData, r.ConfigOnly,
 			copiesLabel(r.LocalLocation, r.RemoteLocation), r.Comment)
+		for _, inst := range r.Instances {
+			if inst.PITR != nil {
+				_, _ = fmt.Fprintf(w, "\t%s PITR base from %s\n", inst.Name, inst.PITR.From)
+			}
+		}
 	}
 	_ = w.Flush()
 	return nil
@@ -522,6 +544,9 @@ type snapshotArchiveOrigin struct {
 }
 
 type snapshotRestoreInstanceResult struct {
+	SnapshotID      int                    `json:"snapshotId"`
+	RecoveredTo     string                 `json:"recoveredTo"`
+	PITRDisabled    bool                   `json:"pitrDisabled"`
 	Instance        string                 `json:"instance"`
 	Created         bool                   `json:"created"`
 	Replaced        bool                   `json:"replaced"`
@@ -549,6 +574,12 @@ type snapshotRestoreInstanceResult struct {
 // filesystem question entirely: the daemon fetches the archive itself.
 func (c *Client) snapshotRestoreInstanceAction(ctx context.Context, cmd *cli.Command) error {
 	instance := cmd.String("instance")
+	target := cmd.String("to")
+	if cmd.IsSet("to") {
+		if _, err := operations.ParseRecoveryTarget(target); err != nil {
+			return err
+		}
+	}
 	if instance == "" {
 		return fmt.Errorf("--instance is required (which instance to restore out of the snapshot)")
 	}
@@ -564,7 +595,12 @@ func (c *Client) snapshotRestoreInstanceAction(ctx context.Context, cmd *cli.Com
 	if !cmd.Bool("yes") {
 		_, _ = fmt.Fprintf(c.out, "About to restore instance %q from %s\n\n", instance, sourceDesc)
 		_, _ = fmt.Fprintln(c.out, "  - If the instance exists here, its container and DATA VOLUME are destroyed and")
-		_, _ = fmt.Fprintln(c.out, "    rebuilt from the snapshot. Data written since the snapshot is lost.")
+		if target != "" {
+			_, _ = fmt.Fprintf(c.out, "    rebuilt through %s. Later writes are lost.\n", target)
+		} else {
+			_, _ = fmt.Fprintln(c.out, "    rebuilt from the snapshot. Data written since the snapshot is lost.")
+		}
+		_, _ = fmt.Fprintln(c.out, "  - If enabled, PITR stops. Re-enable it and take a fresh physical snapshot after restore.")
 		_, _ = fmt.Fprintln(c.out, "  - Its port, resources, image and parameter group are set to the SNAPSHOT's,")
 		_, _ = fmt.Fprintln(c.out, "    not whatever they are now (CPU and RAM fitted to this host if larger).")
 		_, _ = fmt.Fprintln(c.out, "  - Its postgres password becomes the snapshot's. The archive carries only a")
@@ -593,7 +629,12 @@ func (c *Client) snapshotRestoreInstanceAction(ctx context.Context, cmd *cli.Com
 	} else {
 		_, _ = fmt.Fprintf(notes, "\nRestoring %s (this may take a while)...\n", instance)
 	}
-	resp, err := c.request("POST", "/api/snapshot/restore-instance", body)
+	endpoint := "/api/snapshot/restore-instance"
+	if target != "" {
+		endpoint += "-to"
+		body["to"] = target
+	}
+	resp, err := c.request("POST", endpoint, body)
 	if err != nil {
 		return err
 	}
@@ -613,6 +654,15 @@ func (c *Client) snapshotRestoreInstanceAction(ctx context.Context, cmd *cli.Com
 		verb = "Created and restored"
 	}
 	_, _ = fmt.Fprintf(c.out, "\n%s instance %s\n", verb, result.Instance)
+	if result.RecoveredTo != "" {
+		if result.SnapshotID > 0 {
+			_, _ = fmt.Fprintf(c.out, "  PITR base snapshot #%d\n", result.SnapshotID)
+		}
+		_, _ = fmt.Fprintf(c.out, "  Recovered through %s\n", result.RecoveredTo)
+	}
+	if result.PITRDisabled {
+		_, _ = fmt.Fprintf(c.out, "  PITR stopped. Run oddk pitr enable %s and take a new physical snapshot.\n", result.Instance)
+	}
 	_, _ = fmt.Fprintf(c.out, "  Databases: %d\n", result.Databases)
 	_, _ = fmt.Fprintf(c.out, "  Config:    port %d, %d CPU, %d MB, image %s\n",
 		result.Port, result.CPUCores, result.RAMMB, result.Image)
@@ -800,19 +850,28 @@ func describeSnapshotArchiveSource(cmd *cli.Command) (string, error) {
 	archivePath := cmd.String("file")
 	snapshotID := cmd.Int("id")
 	s3URI := cmd.String("s3-uri")
+	if cmd.IsSet("id") && snapshotID <= 0 || cmd.IsSet("file") && archivePath == "" || cmd.IsSet("s3-uri") && s3URI == "" {
+		return "", fmt.Errorf("provide a positive --id or a nonempty --file or --s3-uri")
+	}
 	sources := 0
 	for _, set := range []bool{archivePath != "", snapshotID != 0, s3URI != ""} {
 		if set {
 			sources++
 		}
 	}
-	if sources != 1 {
+	auto := cmd.Name == "restore-instance" && cmd.IsSet("to") && !cmd.IsSet("file") && !cmd.IsSet("id") && !cmd.IsSet("s3-uri")
+	if sources != 1 && !auto {
 		return "", fmt.Errorf("exactly one of --file, --id or --s3-uri is required (the snapshot to restore from)")
 	}
 	if s3URI == "" && (cmd.String("region") != "" || cmd.String("endpoint") != "" || cmd.String("aws-profile") != "") {
 		return "", fmt.Errorf("--region, --endpoint and --aws-profile are only meaningful with --s3-uri")
 	}
 	switch {
+	case auto:
+		if cmd.IsSet("master-key") {
+			return "", fmt.Errorf("--master-key requires an explicit archive")
+		}
+		return "the latest catalogued PITR base covering the target", nil
 	case snapshotID != 0:
 		return fmt.Sprintf("snapshot id %d (this host's catalogue)", snapshotID), nil
 	case s3URI != "":
@@ -831,7 +890,7 @@ func (c *Client) addSnapshotArchiveSource(ctx context.Context, cmd *cli.Command,
 		body["filePath"] = cmd.String("file")
 	case cmd.Int("id") != 0:
 		body["snapshotId"] = cmd.Int("id")
-	default:
+	case cmd.String("s3-uri") != "":
 		body["s3Uri"] = cmd.String("s3-uri")
 		// Best-effort: attach this shell's resolved ambient credentials so the
 		// daemon can reach a bucket its offsite settings do not cover. An empty
